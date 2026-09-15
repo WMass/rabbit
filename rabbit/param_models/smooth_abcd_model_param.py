@@ -1,5 +1,5 @@
 """
-SmoothABCD background estimation param model.
+SmoothABCDparam background estimation param model.
 
 Like ABCD, but the per-bin free parameters along one nominated smoothing axis
 are replaced by an exponential Chebyshev polynomial:
@@ -23,7 +23,6 @@ import tensorflow as tf
 
 from rabbit.param_models.abcd_model import _get_global_indices
 from rabbit.param_models.param_model import ParamModel
-
 
 class SmoothABCDparam(ParamModel):
     """
@@ -95,7 +94,7 @@ class SmoothABCDparam(ParamModel):
 
         # Build outer × smooth index structure for each region
         # outer_global_indices[region] = list of length n_outer,
-        #   each entry is an array of n_smooth global flat indices
+        # each entry is an array of n_smooth global flat indices
         outer_global_indices = {}
         outer_axes_by_region = {}
         smooth_size = None
@@ -129,8 +128,8 @@ class SmoothABCDparam(ParamModel):
             outer_axes = [a for a in remaining if a.name != smoothing_axis]
             outer_axes_by_region[region] = outer_axes
 
-            # For each outer-bin combination, gather the n_smooth global indices
-            # (smooth axis is left free → _get_global_indices returns n_smooth values)
+            # for each outer-bin combination, gather the n_smooth global indices
+            # smooth axis is left free → _get_global_indices returns n_smooth values
             region_outer_indices = []
             for outer_combo in itertools.product(*[range(a.size) for a in outer_axes]):
                 extended_sel = dict(axis_sel)
@@ -260,7 +259,6 @@ class SmoothABCDparam(ParamModel):
     @classmethod
     def parse_args(cls, indata, *args, **kwargs):
         """Parse CLI arguments for SmoothABCD.
-
         Syntax:
             --paramModel SmoothABCD <axis> [order:N] [yieldCorrection:0|1] <process> \\
                          <ch_A> [ax:val ...] <ch_B> [ax:val ...] \\
@@ -329,7 +327,6 @@ class SmoothABCDparam(ParamModel):
 
     def compute(self, param, full=False):
         """Compute per-bin, per-process yield scale factors.
-
         Args:
             param: 1D tensor of length 3 * n_outer * (order+1).
             full: if True return [nbinsfull, nproc]; else [nbins, nproc].
