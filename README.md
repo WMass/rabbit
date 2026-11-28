@@ -132,6 +132,12 @@ For example:
 rabbit_fit.py test_tensor.hdf5 -o results/fitresult.hdf5 -t 0 --doImpacts --globalImpacts --saveHists --computeHistErrors
 ```
 
+### Significance
+`--significance` tests each POI against 0, the background-only hypothesis for a POI that scales a signal: it refits with the POI fixed at 0 and every other parameter profiled, the other POIs included (combine fixes them unless `--floatOtherPOIs 1`), and computes $q_0 = 2(\mathrm{NLL}(0) - \mathrm{NLL}_\mathrm{min})$, one-sided ($q_0 = 0$ for a best fit at or below 0), $Z = \sqrt{q_0}$ and $p_0 = \Phi(-Z)$. Give POI names to test only those. With `-t -1` it is the expected significance for the signal set by `--expectSignal`; with toys, each toy gets its own. A fit to data needs the POI unblinded with `--unblind`; the expected significance alone (`-t -1`) does not. The results are stored as `results["significance"][<POI>]`, a dict with `q0`, `Z`, `p0` and `poi_hat`:
+```bash
+rabbit_fit.py test_tensor.hdf5 -o results/ -t -1 0 --unblind --significance
+```
+
 ### Bin-by-bin statistical uncertainties
 Bin-by-bin statistical uncertainties on the templates are added by default and can be disabled at runtime using the `--noBinByBinStat` option. 
 The Barlow-Beeston method is used to add implicit nuisance parameters for each template bin.

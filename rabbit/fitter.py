@@ -1,4 +1,5 @@
 import contextlib
+import math
 import time
 
 import h5py
@@ -6345,6 +6346,102 @@ class Fitter:
         "nfev",
         "wall_s",
     )
+
+    def poi_is_blinded(self, param):
+        """Whether a fit to (pseudo)data blinds this POI: it has a blinding
+        offset, armed or not. Says nothing about the offset itself."""
+        idx = int(np.where(self.parms.astype(str) == param)[0][0])
+        return bool(
+            self.blinding.enabled and np.asarray(self.blinding.values_poi_add)[idx]
+        )
+
+    def significance(self, param):
+        """Discovery test of a POI against 0, the background-only value of a
+        POI that scales a signal (the Mu and SharedMu models).
+
+        q0 = 2 (NLL(param = 0) - NLL_min), with every other parameter profiled,
+        the other POIs included: what a likelihood scan of the POI gives at 0,
+        including the adjustment of a de-biased objective. It is one-sided, as
+        for a discovery: q0 = 0 when the best fit is at or below 0 (below only
+        with --allowNegativeParam). Under the background-only hypothesis q0
+        asymptotically follows the 50:50 mixture of 0 and chi2_1, so
+        Z = sqrt(q0) and p0 = Phi(-Z).
+
+        Assumes self.x is at the minimum (for an Asimov fit, the expectation).
+        The state is restored afterwards. A background-only fit that never
+        accepts a step gives NaN, as a scan point does.
+
+        Returns a dict with q0, Z, p0 and the best fit value of the POI.
+        """
+        names = self.parms.astype(str)
+        npoi = self.param_model.npoi
+        if param not in names[:npoi]:
+            raise ValueError(
+                f"significance: {param} is not a POI; the POIs are "
+                f"{list(names[:npoi])}"
+            )
+        idx = int(np.where(names == param)[0][0])
+        if bool(self.frozen_params_mask.numpy()[idx]):
+            raise ValueError(f"significance: {param} is frozen in this fit")
+        if self.blinding.enabled and float(self.blinding.offsets_poi_add[idx]) != 0:
+            # x = 0 would be the blinded zero, not the physical one; and the
+            # significance is itself a result the blinding hides
+            raise ValueError(
+                f"significance of {param} needs it unblinded: add --unblind {param}"
+            )
+
+        poi_hat = float(self.get_poi()[idx])
+        if poi_hat <= 0:
+            return {"q0": 0.0, "Z": 0.0, "p0": 0.5, "poi_hat": poi_hat}
+
+        xval = tf.identity(self.x)
+        beta = tf.identity(self.bbstat.beta)
+        half_beta = (
+            None
+            if self.mcstat_half_beta is None
+            else tf.identity(self.mcstat_half_beta)
+        )
+        nll_best = self.reduced_nll().numpy()
+        # the main fit's minimizer outcome, which later outputs report (issue
+        # #218 is the same gap in the scans)
+        minimizer_result = self.minimizer_result
+        warm_start_info = self._warm_start_info
+        fit_preconditioned = self._fit_preconditioned
+
+        # the stored POI is sqrt(poi) unless --allowNegativeParam: 0 either way
+        self.freeze_params(param)
+        try:
+            self.x.assign(tf.tensor_scatter_nd_update(self.x, [[idx]], [0.0]))
+            try:
+                self.minimize()
+            except NoAcceptedStepError as e:
+                logger.warning(f"Significance of {param}: {e} Recording NaN.")
+                q0 = float("nan")
+            else:
+                q0 = 2.0 * (self.reduced_nll().numpy() - nll_best)
+                if self.mcstat_scan_needs_adjustment():
+                    q0 *= float(
+                        self.mcstat_scan_adjustment([idx], [[-float(xval[idx])]])[0]
+                    )
+                # at a tiny q0 the fixed fit can end a hair below the free one
+                q0 = max(float(q0), 0.0)
+        finally:
+            self.x.assign(xval)
+            self.bbstat.beta.assign(beta)
+            if half_beta is not None:
+                self.mcstat_half_beta.assign(half_beta)
+            self.minimizer_result = minimizer_result
+            self._warm_start_info = warm_start_info
+            self._fit_preconditioned = fit_preconditioned
+            self.defreeze_params(param)
+
+        z = math.sqrt(q0)
+        return {
+            "q0": q0,
+            "Z": z,
+            "p0": 0.5 * math.erfc(z / math.sqrt(2.0)),
+            "poi_hat": poi_hat,
+        }
 
     def nll_scan(
         self, param, scan_range, scan_points, use_prefit=False, save_detail=False
