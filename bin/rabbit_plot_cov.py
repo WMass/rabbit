@@ -228,7 +228,8 @@ def main():
         hist_cov_key = f"hist_{'prefit' if args.prefit else 'postfit'}_inclusive_cov"
 
     results = fitresult.get("mappings", fitresult.get("physics_models"))
-    for margs in args.mapping:
+    # without -m, every mapping in the fit result (an empty margs selects all)
+    for margs in args.mapping or [[]]:
 
         if margs == []:
             instance_keys = results.keys()

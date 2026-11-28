@@ -1615,7 +1615,8 @@ def main():
     )
 
     results = fitresult.get("mappings", fitresult.get("physics_models"))
-    for margs in args.mapping:
+    # without -m, every mapping in the fit result (an empty margs selects all)
+    for margs in args.mapping or [[]]:
         if margs == []:
             instance_keys = results.keys()
         else:
