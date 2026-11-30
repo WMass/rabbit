@@ -1048,6 +1048,11 @@ class AxisExpPolyModel(ParamModel):
         **kwargs,
     ):
         self.indata = indata
+        if expectSignal is not None:
+            raise ValueError(
+                "AxisExpPolyModel does not support expectSignal; its parameters "
+                "start at zero, a flat unit background."
+            )
         if order < 1:
             raise ValueError(f"AxisExpPolyModel order must be >= 1, got {order}")
         self.order = int(order)
@@ -1113,6 +1118,8 @@ class AxisExpPolyModel(ParamModel):
                         f"Available: {[p.decode() if isinstance(p, bytes) else p for p in indata.procs]}"
                     )
                 target_encoded.append(encoded)
+        if len(set(target_encoded)) != len(target_encoded):
+            raise ValueError(f"Process listed more than once in '{proc_spec}'.")
         self.proc_idxs = [
             int(np.where(indata.procs == p)[0][0]) for p in target_encoded
         ]
@@ -1120,7 +1127,7 @@ class AxisExpPolyModel(ParamModel):
         cell_shape = [a.size for a in self.cell_axes]
         self.n_cell = int(np.prod(cell_shape))
         self.stride = self.n_cell + sum(self.n_order_groups)
-        self.npoi = len(self.proc_idxs) * self.stride
+        self.npou = len(self.proc_idxs) * self.stride
 
         names = []
         for proc_encoded in target_encoded:
@@ -1143,8 +1150,11 @@ class AxisExpPolyModel(ParamModel):
         centers = np.asarray(axis_by_name[shape_axis].centers, dtype=np.float64)
         edges = np.asarray(axis_by_name[shape_axis].edges, dtype=np.float64)
         lo, hi = float(edges[0]), float(edges[-1])
-        span = max(hi - lo, 1e-6)
-        t = 2.0 * (centers - lo) / span - 1.0
+        if not hi > lo:
+            raise ValueError(
+                f"Shape axis '{shape_axis}' has zero width: edges {lo} to {hi}."
+            )
+        t = 2.0 * (centers - lo) / (hi - lo) - 1.0
 
         basis = []
         for k in range(1, self.order + 1):
@@ -1184,10 +1194,14 @@ class AxisExpPolyModel(ParamModel):
             a.size if a.name == shape_axis else 1 for a in channel_axes
         ]
 
-        self.npou = 0
+        # Background-shape parameters are not results: declared as model
+        # nuisances (POUs) they are never blinded or squared. allowNegativeParam
+        # only governs POIs, and a POU-only model does not vote on it in a
+        # CompositeParamModel.
+        self.npoi = 0
         self.allowNegativeParam = True
         self.is_linear = False
-        self.xparamdefault = tf.zeros([self.npoi], dtype=indata.dtype)
+        self.xparamdefault = tf.zeros([self.npou], dtype=indata.dtype)
 
     def compute(self, param, full=False):
         p_reshaped = [
@@ -1215,10 +1229,13 @@ class AxisExpPolyModel(ParamModel):
                     scaling = tf.reshape(
                         tf.broadcast_to(tf.exp(expo), self.full_shape), [-1, 1]
                     )
-                    proc_col = tf.one_hot(
-                        proc_idx, self.indata.nproc, dtype=self.indata.dtype
+                    # select the column rather than adding (scaling - 1) * one-hot,
+                    # which rounds a tiny scaling to 0 and puts inf * 0 = NaN
+                    # into the other processes when exp() overflows
+                    is_proc = tf.reshape(
+                        tf.range(self.indata.nproc) == proc_idx, [1, -1]
                     )
-                    irnorm = irnorm + (scaling - 1.0) * tf.reshape(proc_col, [1, -1])
+                    irnorm = tf.where(is_proc, scaling, irnorm)
             rnorms.append(irnorm)
         return tf.concat(rnorms, axis=0)
 

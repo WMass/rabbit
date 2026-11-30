@@ -22,7 +22,7 @@ NMASS = 20
 NETA = 2
 
 
-def _write_tensor(outdir, nmass=NMASS, data_scale=None):
+def _write_tensor(outdir, nmass=NMASS, data_scale=None, signal=False):
     axes = [
         hist.axis.Regular(nmass, 5.05, 5.45, name="mass"),
         hist.axis.Regular(NETA, -1.0, 1.0, name="eta"),
@@ -37,6 +37,8 @@ def _write_tensor(outdir, nmass=NMASS, data_scale=None):
     writer.add_channel(h_data.axes, "ch0")
     writer.add_data(h_data, "ch0")
     writer.add_process(h_bkg, "bkg", "ch0", signal=False)
+    if signal:
+        writer.add_process(h_bkg, "sig", "ch0", signal=True)
     writer.write(outfolder=outdir, outfilename="axis_exp_poly")
     return inputdata.FitInputData(os.path.join(outdir, "axis_exp_poly.hdf5"))
 
@@ -70,10 +72,11 @@ def test_basis_is_orthonormal_on_the_grid(indata, order):
 
 
 def test_parameter_count_and_names(indata):
-    # one lnAmpl and one coefficient per order, all per eta cell
+    # one lnAmpl and one coefficient per order, all per eta cell, all of them
+    # model nuisances
     model = _model(indata, 2)
-    assert model.npoi == 3 * NETA
-    assert model.npou == 0
+    assert model.npoi == 0
+    assert model.npou == 3 * NETA
     names = [n.decode() for n in model.params]
     assert names == [
         "lnAmpl_bkg_eta0",
@@ -137,4 +140,54 @@ def test_fit_recovers_the_generating_parameters():
         f = fitter.Fitter(indata, model, make_options(noBinByBinStat=True))
         f.set_nobs(indata.data_obs)
         f.minimize()
-        np.testing.assert_allclose(f.x.numpy()[: model.npoi], p_true, atol=1e-6)
+        np.testing.assert_allclose(f.x.numpy()[: model.npou], p_true, atol=1e-6)
+
+
+def test_blinding_leaves_the_parameters_alone(indata):
+    # POUs are never blinded, so an armed blinded fit opens at the same point
+    model = _model(indata, 2)
+    losses = []
+    for blind in (False, True):
+        f = fitter.Fitter(
+            indata, model, make_options(noBinByBinStat=True), do_blinding=blind
+        )
+        f.set_nobs(indata.data_obs)
+        f.set_blinding_offsets(blind)
+        losses.append(float(f._compute_loss().numpy()))
+    assert losses[0] == losses[1]
+
+
+@pytest.mark.parametrize("ln_ampl", [-40.0, 800.0])
+def test_extreme_scalings_stay_in_their_column(ln_ampl):
+    # exp(-40) is not rounded to 0, and an overflow to inf leaves the other
+    # process at 1 rather than NaN
+    with tempfile.TemporaryDirectory() as outdir:
+        two = _write_tensor(outdir, signal=True)
+        model = load_model("AxisExpPolyModel", two, "ch0", "bkg", "mass", "eta", "1")
+        param = np.zeros(model.npou)
+        param[:NETA] = ln_ampl
+        rnorm = model.compute(tf.constant(param, dtype=two.dtype)).numpy()
+        ibkg = list(two.procs).index(b"bkg")
+        isig = list(two.procs).index(b"sig")
+        with np.errstate(over="ignore"):
+            np.testing.assert_allclose(rnorm[:, ibkg], np.exp(ln_ampl), rtol=1e-12)
+        np.testing.assert_array_equal(rnorm[:, isig], 1.0)
+
+
+def test_expect_signal_raises(indata):
+    with pytest.raises(ValueError, match="expectSignal"):
+        load_model(
+            "AxisExpPolyModel",
+            indata,
+            "ch0",
+            "bkg",
+            "mass",
+            "eta",
+            "1",
+            expectSignal=[("bkg", 1.0)],
+        )
+
+
+def test_repeated_process_raises(indata):
+    with pytest.raises(ValueError, match="more than once"):
+        load_model("AxisExpPolyModel", indata, "ch0", "bkg,bkg", "mass", "eta", "1")
