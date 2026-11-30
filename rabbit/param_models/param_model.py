@@ -20,6 +20,17 @@ def compute_batched(model, params, full=False):
     return tfh.map_batch(lambda param: model.compute(param, full), (params,))
 
 
+def axes_in_channel_order(names, channel_axes):
+    """The channel axes named in `names`, in the channel's storage order.
+
+    A model enumerates its parameter names over these axes and reshapes the
+    same parameter slice onto the channel's axes, so both have to use one
+    order; the order the axes are listed on the command line is not it.
+    """
+    wanted = set(names)
+    return [a for a in channel_axes if a.name in wanted]
+
+
 class ParamModel:
 
     def __init__(self, indata, *args, **kwargs):
@@ -664,7 +675,7 @@ class AxisNormModel(ParamModel):
                     f"Available: {list(axis_by_name.keys())}"
                 )
         self.requested_axis_names = set(requested_names)
-        self.requested_axes = [axis_by_name[n] for n in requested_names]
+        self.requested_axes = axes_in_channel_order(requested_names, axes)
 
         if proc_spec == "all":
             target_encoded = list(indata.procs)
@@ -849,7 +860,7 @@ class AxisExpModel(ParamModel):
                     f"Axis '{name}' appears in both shape_axis and cell_axes."
                 )
         self.cell_axis_names = set(cell_names)
-        self.cell_axes = [axis_by_name[n] for n in cell_names]
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
         self.shape_axis = shape_axis
 
         # Slope axes: subset of cell axes; default = all cell axes (per-cell slopes)
@@ -864,7 +875,7 @@ class AxisExpModel(ParamModel):
                     f"Slope axes must be a subset of cell axes."
                 )
         self.slope_axis_names = set(slope_names)
-        self.slope_axes = [axis_by_name[n] for n in slope_names]
+        self.slope_axes = axes_in_channel_order(slope_names, channel_axes)
         slope_shape = [a.size for a in self.slope_axes]
         self.n_slope_groups = int(np.prod(slope_shape))
 
@@ -1068,7 +1079,7 @@ class AxisExpPolyModel(ParamModel):
                     f"Axis '{name}' appears in both shape_axis and cell_axes."
                 )
         self.cell_axis_names = set(cell_names)
-        self.cell_axes = [axis_by_name[n] for n in cell_names]
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
         self.shape_axis = shape_axis
 
         if order_axes_csv is None:
@@ -1085,7 +1096,7 @@ class AxisExpPolyModel(ParamModel):
                 )
             groupings.append(names)
         self.order_axis_names = [set(g) for g in groupings]
-        self.order_axes = [[axis_by_name[n] for n in g] for g in groupings]
+        self.order_axes = [axes_in_channel_order(g, channel_axes) for g in groupings]
         self.n_order_groups = [
             int(np.prod([a.size for a in axes])) for axes in self.order_axes
         ]
@@ -1288,7 +1299,7 @@ class AxisBernsteinModel(ParamModel):
                     f"Axis '{name}' appears in both shape_axis and cell_axes."
                 )
         self.cell_axis_names = set(cell_names)
-        self.cell_axes = [axis_by_name[n] for n in cell_names]
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
         self.shape_axis = shape_axis
 
         if proc_spec == "all":
