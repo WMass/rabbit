@@ -978,22 +978,26 @@ class AxisExpPolyModel(ParamModel):
 
         rnorm = exp(lnAmpl_c + sum_{k=1..N} c_k,g_k * P_k(t))
 
-    with t the shape-axis bin centre mapped affinely onto [-1, 1] and P_k an
-    orthogonal polynomial basis built ON THE ACTUAL BIN GRID.  Order N = 1 is
-    AxisExpModel (a slope), N = 2 adds curvature, and each higher order adds a
-    genuinely new direction.
+    with t the shape-axis bin centre mapped affinely onto [-1, 1] by the axis
+    edges, and P_k a polynomial of degree k orthonormalised on the bin centres
+    (modified Gram-Schmidt): zero mean over the bins, orthogonal to the lower
+    orders, unit rms.  N = 1 is an exponential slope, N = 2 adds curvature.
 
-    **Why the basis is orthogonalised on the grid rather than nominally.**  Any
-    polynomial basis of the same degree spans the same functions, so the fitted
-    optimum cannot tell them apart -- but the Hessian can, and a fit that stalls
-    on a near-flat direction is the failure this basis exists to avoid.  Nominal
-    Legendre polynomials are orthogonal as integrals over [-1, 1], which is not
-    orthogonality over 80 bin centres: anchoring t at the first and last bin
-    CENTRE puts both at exactly +/-1 and leaves <P_2, 1> = +1.3e-2 with mutual
-    overlaps to 8e-2.  The overlap with the CONSTANT is the one that matters,
-    because lnAmpl is a free constant, one per cell.  Mapping with the axis EDGES
-    and running modified Gram-Schmidt against the constant and each lower order
-    gives overlaps of 5e-17 to 5e-16 for orders 1-4, for any binning.
+    **Orthogonality to the constant.**  lnAmpl is a free constant per cell, so a
+    shape term with a nonzero mean over the bins shares a direction with it.  An
+    uncentred curvature term (u^2, with u centred on the axis) has 56% of its
+    variance along the constant, and made a B+ -> J/psi K+ data fit stall.
+    Legendre polynomials on the bin centres already remove nearly all of that
+    (<P_2, 1> ~ 1e-2); Gram-Schmidt on the grid removes it exactly, for any
+    binning.  It does not decorrelate the fit beyond that: the Poisson Hessian
+    weights the bins by the expected yield, so for a steeply falling background
+    the orders stay correlated with lnAmpl and with each other.
+
+    **Relation to AxisExpModel.**  For N = 1 the functions are the same but the
+    parameters are not.  AxisExpModel uses x = (c - c_first) / (c_last - c_first)
+    on the bin centres c; here P_1 = (c - cbar) / s, with cbar and s the mean and
+    rms spread of the centres.  AxisExpModel's (lnAmpl, slope) are
+    (lnAmpl + c_1 (c_first - cbar) / s, c_1 (c_last - c_first) / s).
 
     Grouping: lnAmpl over cell_axes, and each polynomial order over its own
     subset of the cell axes.  Fewer groupings than the order means the remaining
@@ -1002,11 +1006,14 @@ class AxisExpPolyModel(ParamModel):
     property of the background's kinematics is shared, and sharing it is what
     keeps the parameter count from tracking the cell count.
 
-    All parameters are unconstrained reals -- exp() of anything real is positive,
-    so there is no boundary, no softplus, and no coefficient-positivity
-    degeneracy.  All zeros is a flat unit background, and every order nests the
-    one below it at an interior point, so a chi-square difference between
-    adjacent orders is a likelihood ratio for one parameter.
+    All parameters are model nuisances (POUs), so they are not blinded, and
+    unconstrained reals -- exp() of anything real is positive, so there is no
+    boundary, no softplus, and no coefficient-positivity degeneracy.  All zeros
+    is a flat unit background.  Every order nests the one below it at zero;
+    going from order k - 1 to k adds one parameter per process and per group of
+    the order-k grouping, so the chi-square difference between adjacent orders
+    has that many degrees of freedom (one only for a single process and an
+    order-k coefficient shared by all cells).
 
     Usage::
 

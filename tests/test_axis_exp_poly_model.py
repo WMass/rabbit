@@ -104,6 +104,25 @@ def test_order_one_is_an_exponential_slope(indata):
     np.testing.assert_allclose(rnorm, expected, rtol=1e-12)
 
 
+def test_order_one_converts_to_axis_exp_model(indata):
+    # the conversion stated in the docstring
+    poly = _model(indata, 1)
+    exp_model = load_model("AxisExpModel", indata, "ch0", "bkg", "mass", "eta")
+    ln_ampl = np.array([0.3, -0.2])
+    c1 = np.array([0.5, -1.0])
+
+    c = np.asarray(indata.channel_info["ch0"]["axes"][0].centers, dtype=np.float64)
+    cbar, s = c.mean(), c.std()
+    a_exp = ln_ampl + c1 * (c[0] - cbar) / s
+    b_exp = c1 * (c[-1] - c[0]) / s
+
+    np.testing.assert_allclose(
+        _rnorm_bkg(exp_model, np.concatenate([a_exp, b_exp])),
+        _rnorm_bkg(poly, np.concatenate([ln_ampl, c1])),
+        rtol=1e-5,  # AxisExpModel computes its bin centres in float32
+    )
+
+
 def test_each_order_nests_the_one_below(indata):
     low = _model(indata, 1)
     high = _model(indata, 2)
