@@ -97,7 +97,8 @@ class SmoothABCD(ParamModel):
         #   each entry is an array of n_smooth global flat indices
         outer_global_indices = {}
         outer_axes_by_region = {}
-        smooth_size = None
+        smooth_ax_A = None
+        outer_axes_A = None
 
         for region, ch_dict in zip(
             "ABCD", [channel_A, channel_B, channel_C, channel_D]
@@ -116,16 +117,41 @@ class SmoothABCD(ParamModel):
                     f"Free axes: {[a.name for a in remaining]}"
                 )
 
-            n_smooth = smooth_ax.size
-            if smooth_size is None:
-                smooth_size = n_smooth
-            elif smooth_size != n_smooth:
+            outer_axes = [a for a in remaining if a.name != smoothing_axis]
+            outer_by_name = {a.name: a for a in outer_axes}
+            if len(outer_by_name) != len(outer_axes):
                 raise ValueError(
-                    f"Smoothing axis '{smoothing_axis}' has inconsistent size: "
-                    f"expected {smooth_size}, got {n_smooth} in region {region}"
+                    f"Region {region} has duplicate outer axis names"
                 )
 
-            outer_axes = [a for a in remaining if a.name != smoothing_axis]
+            if region == "A":
+                smooth_ax_A = smooth_ax
+                outer_axes_A = outer_axes
+            else:
+                if not (
+                    np.array_equal(smooth_ax.edges, smooth_ax_A.edges)
+                    and np.array_equal(smooth_ax.centers, smooth_ax_A.centers)
+                ):
+                    raise ValueError(
+                        f"Smoothing axis {smoothing_axis!r} in region {region} "
+                        "has different bin edges or centers from region A"
+                    )
+
+                expected_names = [a.name for a in outer_axes_A]
+                if set(outer_by_name) != set(expected_names):
+                    raise ValueError(
+                        f"Region {region} has outer axes {list(outer_by_name)}; "
+                        f"region A has {expected_names}"
+                    )
+                outer_axes = [outer_by_name[name] for name in expected_names]
+                for reference, axis in zip(outer_axes_A, outer_axes):
+                    if axis.size != reference.size or any(
+                        axis.bin(i) != reference.bin(i) for i in range(reference.size)
+                    ):
+                        raise ValueError(
+                            f"Outer axis {axis.name!r} in region {region} "
+                            "has different binning from region A"
+                        )
             outer_axes_by_region[region] = outer_axes
 
             # For each outer-bin combination, gather the n_smooth global indices
@@ -141,7 +167,7 @@ class SmoothABCD(ParamModel):
 
             outer_global_indices[region] = region_outer_indices
 
-        n_smooth = smooth_size
+        n_smooth = smooth_ax_A.size
         n_outer = len(outer_global_indices["A"])
         self.n_outer = n_outer
         self.n_smooth = n_smooth
@@ -156,9 +182,6 @@ class SmoothABCD(ParamModel):
         # Chebyshev basis matrix from bin centres of the smooth axis.
         # x̃ ∈ [-1, 1] with the axis edges mapped to the interval endpoints,
         # matching the WRemnants spectrum regressor's transform_chebyshev.
-        ch_name_A, axis_sel_A = next(iter(channel_A.items()))
-        axes_A = indata.channel_info[ch_name_A]["axes"]
-        smooth_ax_A = next(a for a in axes_A if a.name == smoothing_axis)
         x_centers = np.array(smooth_ax_A.centers)
         edges = np.array(smooth_ax_A.edges)
         x_min, x_max = float(edges[0]), float(edges[-1])
