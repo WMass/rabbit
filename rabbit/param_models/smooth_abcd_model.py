@@ -44,6 +44,14 @@ class SmoothABCD(ParamModel):
     where ``yieldCorrection:0`` is the default; pass ``yieldCorrection:1`` to
     enable the yield-level form.
 
+    To load starting coefficients and their stored polynomial order, use
+    ``params:<path>`` instead of ``order:N``. For example, with a background
+    process named ``Fake`` and four channels named ``A`` through ``D``::
+
+        --paramModel SmoothABCD pt params:params.hdf5 Fake A B C D
+
+    Use ``params:aux:<name>`` to read a bundle from the fit input instead.
+
     Python constructor:
         SmoothABCD(indata, "pt", "nonprompt",
                    channel_A={"ch_fakes": {"iso": 0}},
