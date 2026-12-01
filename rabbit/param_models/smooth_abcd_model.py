@@ -86,6 +86,9 @@ class SmoothABCD(ParamModel):
                 to enforce the ABCD relation on yields for arbitrary MC
                 templates. Default False.
         """
+        if order < 0:
+            raise ValueError(f"SmoothABCD polynomial order must be nonnegative, got {order}")
+
         self.indata = indata
         self.order = order
         self.yield_correction = yield_correction
