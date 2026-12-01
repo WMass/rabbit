@@ -311,7 +311,9 @@ class SmoothABCD(ParamModel):
         if tokens and tokens[0].startswith("params:"):
             from .smooth_extended_abcd_model import resolve_params_token
 
-            initial_params, order = resolve_params_token(tokens.pop(0), indata)
+            initial_params, params_order = resolve_params_token(tokens.pop(0), indata)
+            if params_order is not None:
+                order = params_order
         elif tokens and tokens[0].startswith("order:"):
             order = int(tokens.pop(0).split(":", 1)[1])
         if tokens and tokens[0].startswith(("order:", "params:")):
