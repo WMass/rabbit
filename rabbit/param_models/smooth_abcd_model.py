@@ -38,7 +38,7 @@ class SmoothABCD(ParamModel):
     Parameters are pure model nuisances (npoi=0, npou=3·n_outer·(order+1)).
 
     CLI syntax:
-        --paramModel SmoothABCD <axis> [order:N] [yieldCorrection:0|1] <process> \\
+        --paramModel SmoothABCD <axis> [order:N | params:<src>] [yieldCorrection:0|1] <process> \\
                      <ch_A> [ax:val ...] <ch_B> [ax:val ...] \\
                      <ch_C> [ax:val ...] <ch_D> [ax:val ...]
     where ``yieldCorrection:0`` is the default; pass ``yieldCorrection:1`` to
@@ -64,6 +64,7 @@ class SmoothABCD(ParamModel):
         channel_D,
         order=1,
         yield_correction=False,
+        initial_params=None,
         **kwargs,
     ):
         """
@@ -240,14 +241,24 @@ class SmoothABCD(ParamModel):
         self.is_linear = False
         self.allowNegativeParam = False
         # Default: all coefficients 0 → exp(0) = 1 (MC template as starting point)
-        self.xparamdefault = tf.zeros([self.nparams], dtype=indata.dtype)
+        if initial_params is None:
+            self.xparamdefault = tf.zeros([self.nparams], dtype=indata.dtype)
+        else:
+            initial_params = np.asarray(initial_params)
+            expected_shape = (self.nparams,)
+            if initial_params.shape != expected_shape:
+                raise ValueError(
+                    f"Initial SmoothABCD params have shape {initial_params.shape}; "
+                    f"expected {expected_shape}."
+                )
+            self.xparamdefault = tf.constant(initial_params, dtype=indata.dtype)
 
     @classmethod
     def parse_args(cls, indata, *args, **kwargs):
         """Parse CLI arguments for SmoothABCD.
 
         Syntax:
-            --paramModel SmoothABCD <axis> [order:N] [yieldCorrection:0|1] <process> \\
+            --paramModel SmoothABCD <axis> [order:N | params:<src>] [yieldCorrection:0|1] <process> \\
                          <ch_A> [ax:val ...] <ch_B> [ax:val ...] \\
                          <ch_C> [ax:val ...] <ch_D> [ax:val ...]
         ``yieldCorrection`` defaults to 0 (no MC factor); pass
@@ -255,15 +266,22 @@ class SmoothABCD(ParamModel):
         """
         if len(args) < 6:
             raise ValueError(
-                "SmoothABCD expects: axis [order:N] [yieldCorrection:0|1] process "
+                "SmoothABCD expects: axis [order:N | params:<src>] [yieldCorrection:0|1] process "
                 "ch_A [ax:val ...] ch_B [ax:val ...] ch_C [ax:val ...] ch_D [ax:val ...]"
             )
         tokens = list(args)
         smoothing_axis = tokens.pop(0)
 
         order = 1
-        if tokens and tokens[0].startswith("order:"):
+        initial_params = None
+        if tokens and tokens[0].startswith("params:"):
+            from .smooth_extended_abcd_model import resolve_params_token
+
+            initial_params, order = resolve_params_token(tokens.pop(0), indata)
+        elif tokens and tokens[0].startswith("order:"):
             order = int(tokens.pop(0).split(":", 1)[1])
+        if tokens and tokens[0].startswith(("order:", "params:")):
+            raise ValueError("SmoothABCD: specify either order:N or params:<src>, not both")
 
         yield_correction = False
         if tokens and tokens[0].startswith("yieldCorrection:"):
@@ -304,6 +322,7 @@ class SmoothABCD(ParamModel):
             channel_D,
             order=order,
             yield_correction=yield_correction,
+            initial_params=initial_params,
             **kwargs,
         )
 
