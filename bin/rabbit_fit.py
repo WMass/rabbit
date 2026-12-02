@@ -26,6 +26,7 @@ import numpy as np
 from scipy.stats import chi2
 
 from rabbit import fitter, inputdata, parsing, snapshot, workspace
+from rabbit.callbacks import NoAcceptedStepError
 from rabbit.constraints import helpers as ch
 from rabbit.constraints import postfit as cpostfit
 from rabbit.mappings import helpers as mh
@@ -595,9 +596,34 @@ def save_hists(args, mappings, fitter, ws, prefit=True, profile=False, blind=Fal
                     # the start above is already the main (de-biased) fit's
                     # minimum, which q >= 0 relies on: warm (trust-constr only),
                     # no MC-stat ordinary-likelihood leg
-                    cb = fitter_saturated.minimize(
-                        warm_start=True, mcstat_warm_start=False
-                    )
+                    try:
+                        cb = fitter_saturated.minimize(
+                            warm_start=True, mcstat_warm_start=False
+                        )
+                    except NoAcceptedStepError as e:
+                        # the main fit's results stand without this test: NaN
+                        # for its statistic, and its status says why
+                        logger.warning(
+                            f"Skipping the saturated test of '{mapping.key}': {e}"
+                        )
+                        ws.add_chi2(
+                            float("nan"),
+                            saturated_model.npou,
+                            prefit,
+                            mapping,
+                            saturated=True,
+                        )
+                        if fitter_saturated.mcstat_debias_active:
+                            ws.add_value(
+                                float("nan"), "mcstat_pvalue_saturated", mapping.key
+                            )
+                        ws.add_minimizer_status(
+                            fitter_saturated.minimizer_status(),
+                            mapping_key=mapping.key,
+                            group="saturated_fit",
+                        )
+                        saturated_ok = False
+                if saturated_ok:
                     cov_saturated = None
                     edmval = None
                     if not args.noHessian:
@@ -880,12 +906,20 @@ def fit(args, fitter, ws, dofit=True):
                 f"[timing] minimizer: {len(cb.loss_history)} iterations recorded"
             )
 
-        # the main fit's convergence outcome (for trust-constr: the KKT
-        # optimality, constraint violation, multipliers and constraint values,
-        # the only meaningful convergence measures at an active constraint)
+        # The minimizer's own outcome, kept for diagnostics: it is not the
+        # fit's convergence verdict, which is the EDM. The default tolerances
+        # run the minimizer until it cannot improve, so at a converged point it
+        # usually reports a failure (e.g. trust-krylov status 2). For
+        # trust-constr it carries the KKT optimality, constraint violation,
+        # multipliers and constraint values, the meaningful measures at an
+        # active constraint.
         status = fitter.minimizer_status()
         if status is not None:
-            logger.info(f"minimizer status: {status}")
+            logger.debug(
+                f"minimizer status: {status} (diagnostic only: with the default "
+                "tolerances the minimizer runs until it cannot improve, so a "
+                "failure status is expected; convergence is judged by the EDM)"
+            )
             ws.add_minimizer_status(status)
 
     # default for add_parms_hist below: NaN variances so the parms hist is
@@ -1501,11 +1535,9 @@ def main():
             # after each per-tau minimize, discarding finished fits mid-scan.
             _md.append("--lCurveScan / --lCurveOptimize")
         if args.covarianceFit:
-            # Fitter.__init__ builds a dense [nbins, nbins] tf.linalg.diag when
-            # no data_cov_inv is in the workspace -- ~68 GB at 92144 bins -- and
-            # that runs before init_fit_parms reaches _build_shards, so without
-            # this entry the user gets an allocation failure rather than the
-            # refusal naming the flag.
+            # The dense data covariance couples all bins, so the shards cannot
+            # split the data term (MultiDeviceFitter refuses it as well); checked
+            # here so the run ends before the input is loaded.
             _md.append("--covarianceFit")
         if args.diagnostics and not args.noBinByBinStat:
             # loss_val_grad_hess_beta takes a jacobian over the full-length
@@ -1636,7 +1668,7 @@ def main():
     # loud, with the numbers, before the minimiser starts.
     if args.nDevices > 1:
         _hess_per_iter = []
-        if args.minimizerMethod in ("trust-exact", "dogleg", "tf-trust-exact"):
+        if args.minimizerMethod in fitter.DENSE_HESSIAN_METHODS:
             _hess_per_iter.append(f"--minimizerMethod {args.minimizerMethod}")
         if args.asymImpacts and args.asymImpactsHess == "exact":
             _hess_per_iter.append("--asymImpacts with --asymImpactsHess exact")

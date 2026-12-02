@@ -147,14 +147,14 @@ CASES = {
 }
 
 
-def _fitter(outdir, case):
+def _fitter(outdir, case, **options):
     spec = CASES[case]
     indata = inputdata.FitInputData(_tensor(outdir, **spec.get("tensor", {})))
     model = load_model("Mu", indata, expectSignal=[("sig", 1.3)])
     f = fitter.Fitter(
         indata,
         model,
-        make_options(**spec.get("options", {})),
+        make_options(**{**spec.get("options", {}), **options}),
         do_blinding=spec.get("blinded", False),
     )
     f.set_nobs(indata.data_obs)
@@ -172,13 +172,13 @@ def _points(f, seed=1):
 
 
 def _single(f, X, fn):
-    """fn() at each column of X, with self.x restored afterwards."""
+    """fn(b) at each column b of X, with self.x restored afterwards."""
     xsave = f.x.numpy()
     try:
         out = []
         for b in range(X.shape[-1]):
             f.x.assign(X[:, b])
-            out.append(fn())
+            out.append(fn(b))
         return out
     finally:
         f.x.assign(xsave)
@@ -194,12 +194,14 @@ def test_batch_equals_single_evaluations(case, full_nll):
             pytest.skip("BinByBinStat.lbeta has no full_nll for normal-multiplicative")
         X = _points(f)
         batched = f._compute_nll_batched(tf.constant(X), full_nll=full_nll).numpy()
-        single = _single(f, X, lambda: float(f._compute_nll(full_nll=full_nll).numpy()))
+        single = _single(
+            f, X, lambda b: float(f._compute_nll(full_nll=full_nll).numpy())
+        )
         assert batched.shape == (NBATCH,)
         np.testing.assert_allclose(batched, single, rtol=RTOL, atol=0)
         if not full_nll:
             # and the traced (jit-compiled where enabled) loss agrees too
-            traced = _single(f, X, lambda: float(f.loss_val().numpy()))
+            traced = _single(f, X, lambda b: float(f.loss_val().numpy()))
             np.testing.assert_allclose(batched, traced, rtol=1e-11, atol=0)
 
 
@@ -215,7 +217,7 @@ def test_gradient_of_the_sum_is_the_per_point_gradient(case):
             tape.watch(X)
             total = tf.reduce_sum(f._compute_nll_batched(X))
         grads = tape.gradient(total, X).numpy()
-        single = _single(f, X.numpy(), lambda: f.loss_val_grad()[1].numpy())
+        single = _single(f, X.numpy(), lambda b: f.loss_val_grad()[1].numpy())
         for b in range(NBATCH):
             np.testing.assert_allclose(grads[:, b], single[b], rtol=1e-9, atol=1e-10)
 
@@ -237,7 +239,9 @@ def _fits_to(f, X, assign, restore):
     try:
         for b in range(X.shape[-1]):
             assign(b)
-            single.append(_single(f, X[:, b : b + 1], f._compute_nll)[0].numpy())
+            single.append(
+                _single(f, X[:, b : b + 1], lambda b: f._compute_nll())[0].numpy()
+            )
     finally:
         restore()
     return np.array(single)
@@ -321,9 +325,11 @@ BBB_CASES = [
 
 def _toy_beta0(f, seed=13):
     """NBATCH bin-by-bin stat constraint centres [.., B] around the stored
-    ones, of the β shape; additive centres shift, multiplicative ones scale
-    (gamma lite: some centres 0, which log_beta0 maps to log 1; for gamma
-    full mode see test_full_gamma_zero_centres_are_nan_unbatched_too)."""
+    ones, of the β shape; additive centres shift, multiplicative ones scale.
+    gamma: some centres 0, as frequentist toys draw them at low kstat, which
+    log_beta0 maps to log 1: whole bins in column 1 and, in full mode, the
+    signal in column 2 (it has the smallest kstat / norm, so its profile
+    minimum can be on the threshold)."""
     beta00 = f.bbstat.beta0.numpy()
     rng = np.random.default_rng(seed)
     noise = rng.standard_normal(beta00.shape + (NBATCH,))
@@ -331,8 +337,10 @@ def _toy_beta0(f, seed=13):
         beta0 = beta00[..., None] + 0.3 * noise
     else:
         beta0 = beta00[..., None] * np.exp(0.2 * noise)
-    if f.bbstat.binByBinStatType == "gamma" and f.bbstat.binByBinStatMode == "lite":
-        beta0[::5, 1] = 0.0
+    if f.bbstat.binByBinStatType == "gamma":
+        beta0[::5, ..., 1] = 0.0
+        if f.bbstat.binByBinStatMode == "full":
+            beta0[2::5, 0, 2] = 0.0
     return beta0
 
 
@@ -428,7 +436,9 @@ def test_per_element_constraint_centres():
         try:
             for b in range(NBATCH):
                 f.x0.assign(x0[:, b])
-                single.append(_single(f, X[:, b : b + 1], f._compute_nll)[0].numpy())
+                single.append(
+                    _single(f, X[:, b : b + 1], lambda b: f._compute_nll())[0].numpy()
+                )
         finally:
             f.x0.assign(x00)
         np.testing.assert_allclose(batched, single, rtol=RTOL, atol=0)
@@ -440,7 +450,7 @@ def test_unprofiled_batch_equals_single_evaluations(case):
         f = _fitter(tmp, case)
         X = _points(f)
         batched = f._compute_nll_batched(tf.constant(X), profile=False).numpy()
-        single = _single(f, X, lambda: float(f._compute_nll(profile=False).numpy()))
+        single = _single(f, X, lambda b: float(f._compute_nll(profile=False).numpy()))
         np.testing.assert_allclose(batched, single, rtol=RTOL, atol=0)
 
 
@@ -475,7 +485,7 @@ def test_sparse_yields_broadcast_rates_like_dense(rate_shape, masked):
             f.set_nobs(indata.data_obs)
             X = _points(f)
             nlls[sparse] = f._compute_nll_batched(tf.constant(X)).numpy()
-            single = _single(f, X, lambda: float(f._compute_nll().numpy()))
+            single = _single(f, X, lambda b: float(f._compute_nll().numpy()))
             np.testing.assert_allclose(nlls[sparse], single, rtol=RTOL, atol=0)
         np.testing.assert_allclose(nlls[True], nlls[False], rtol=1e-12, atol=0)
 
@@ -631,11 +641,10 @@ def test_traced_loss_keeps_the_static_batch_width(case, monkeypatch):
     assert [t.shape[-1] for t in outputs] == [1, 1]
 
 
-def test_full_gamma_zero_centres_are_nan_unbatched_too():
-    """Not batching specific: gamma full mode gives a NaN likelihood where a
-    constraint centre is 0, which a frequentist toy draws for low kstat
-    (Poisson(kstat beta) / kstat). Batched and unbatched agree on it; this
-    pins the behaviour until it is fixed on its own."""
+def test_full_gamma_zero_centres_batched_equal_single():
+    """Gamma full mode with constraint centres 0 in whole bins, which a
+    frequentist toy draws for low kstat (Poisson(kstat beta) / kstat): the
+    likelihood is finite, and batched and unbatched agree on it."""
     with tempfile.TemporaryDirectory() as tmp:
         f = _fitter(tmp, "bbb_full_gamma")
         X = _points(f)[:, :1]
@@ -651,7 +660,8 @@ def test_full_gamma_zero_centres_are_nan_unbatched_too():
             lambda b: f.bbstat.set_beta0(tf.constant(beta0)),
             lambda: f.bbstat.set_beta0(tf.constant(beta00)),
         )
-        assert np.isnan(batched).all() and np.isnan(single).all()
+        assert np.isfinite(batched).all()
+        np.testing.assert_allclose(batched, single, rtol=RTOL, atol=0)
 
 
 @pytest.mark.parametrize("case", ["dense", "bbb_full_gamma", "chisq"])

@@ -73,12 +73,11 @@ def _draws(bb, randomize, variable):
 
 def _check_spread(bb, stat_type, draws, centre, width):
     """Sample mean and standard deviation per entry against the centre and
-    width. Masked entries have no constraint: normal-multiplicative leaves
-    them at their centre, gamma draws them with its placeholder kstat (not
-    checked here), normal-additive does not use betamask."""
+    width. Masked entries have no constraint: gamma and normal-multiplicative
+    keep them at their centre. Normal-additive does not use betamask."""
     mask = bb.betamask.numpy()
-    if stat_type == "normal-multiplicative":
-        assert (draws[:, mask] == centre[mask][None]).all()
+    if stat_type != "normal-additive":
+        np.testing.assert_array_equal(draws[:, mask], 1.0)
     if stat_type == "normal-additive":
         mask = np.zeros_like(mask)
     mean, std = draws.mean(axis=0)[~mask], draws.std(axis=0)[~mask]
