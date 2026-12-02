@@ -14,7 +14,7 @@ from scipy.stats import norm
 from rabbit import asymptotic_limits, fitter, inputdata, parsing, workspace
 from rabbit.mappings import helpers as mh
 from rabbit.param_models import helpers as ph
-from rabbit.tfhelpers import edmval_cov
+from rabbit.snapshot import sibling_snapshot_path
 
 from wums import output_tools, logging  # isort: skip
 
@@ -23,6 +23,8 @@ logger = None
 
 def make_parser():
     parser = parsing.common_parser()
+    # The background hypothesis is a regular point in the linear POI coordinate.
+    parser.set_defaults(allowNegativeParam=True)
     parser.add_argument("--outname", default="limits.hdf5", help="output file name")
     parser.add_argument(
         "--modes",
@@ -30,196 +32,188 @@ def make_parser():
         default=["gaussian", "likelihood"],
         type=str,
         choices=["gaussian", "likelihood"],
-        help="Different modes of approximations to be used",
+        help="Use quadratic profiles (gaussian), numerical profiles (likelihood), or both",
     )
     parser.add_argument(
         "--asymptoticLimits",
         nargs="+",
         default=[],
         type=str,
-        help="Compute asymptotic upper limit based on CLs based on specified parameter, either on the parameter itself or on the (masked) channel via '--mapping'",
+        help="Parameters defining the zero-signal hypothesis. With --mapping, report a limit on its scalar output.",
     )
     parser.add_argument(
         "--levels",
         nargs="+",
         default=[0.05],
         type=float,
-        help="Confidence level for asymptotic upper limit, multiple are possible",
+        help="CLs thresholds (0.05 gives a 95% upper limit)",
     )
 
     return parser
 
 
-def do_asymptotic_limits(args, fitter, ws, data_values, mapping=None, fit_data=False):
-    if fit_data:
-        logger.info("Perform background only fit")
-        # set process to zero and freeze
-        fitter.freeze_params(args.asymptoticLimits)
+def _postfit_cov(fitter):
+    """Postfit covariance at the current point, as rabbit_fit.py reports it: for
+    an MC-stat de-biased fit the sandwich, with the curvature covariance kept
+    for the adjusted likelihood contours (Fitter.mcstat_scan_adjustment)."""
+    val, grad, hess = fitter.loss_val_grad_hess()
+    edmval, _, cov_curv, cov = fitter.mcstat_postfit_covariances(grad, hess)
+    if not 0 <= float(edmval) <= 1e-4:
+        raise RuntimeError(f"Limit reference fit is not stationary (EDM {edmval})")
+    fitter.cov.assign(cov)
+    if fitter.mcstat_debias_active:
+        fitter.mcstat_cov_curv.assign(cov_curv)
+        fitter.set_mcstat_scan_covariances(
+            np.arange(int(fitter.x.shape[0])), cov_curv, cov
+        )
+    return edmval
 
-        fitter.minimize()
 
-        # set asimov from background only fit
-        fitter.set_nobs(fitter.expected_yield())
+def _mcstat_contour_factor(fitter, idx=None, fun=None):
+    """Adjustment of the likelihood-contour level for an MC-stat de-biased fit:
+    the profile of the de-biased objective reaches q at q / factor, factor =
+    curvature / reported variance of the parameter (idx) or of the mapping
+    output (fun). 1 for an ordinary fit."""
+    if not fitter.mcstat_scan_needs_adjustment():
+        return 1.0
+    if fun is None:
+        return float(fitter.mcstat_scan_adjustment([idx], [[1.0]])[0])
 
-        # defreeze process again to evaluate it's dependencies
-        fitter.defreeze_params(args.asymptoticLimits)
+    def variance():
+        return fitter.expected_with_variance(
+            fun,
+            profile=True,
+            compute_cov=False,
+            compute_global_impacts=False,
+            need_observables=True,
+            inclusive=True,
+        )[1].numpy()[0]
 
-    if not args.noHessian:
-        # compute the covariance matrix and estimated distance to minimum
-
-        val, grad, hess = fitter.loss_val_grad_hess()
-        edmval, cov = edmval_cov(grad, hess)
-
-        logger.info(f"edmval: {edmval}")
-
+    var_reported = variance()
+    cov = fitter.cov.numpy()
+    fitter.cov.assign(fitter.mcstat_cov_curv)
+    try:
+        var_curv = variance()
+    finally:
         fitter.cov.assign(cov)
+    return float(var_curv / var_reported)
 
-        del cov
 
-    # Clone fitter to simultaneously minimize on asimov dataset
+def _estimate(fit, idx, fun):
+    """Best fit and standard error in the units of the reported limit."""
+    if fun is None:
+        return float(fit.get_x()[idx]), np.sqrt(float(fit.cov[idx, idx]))
+    value, variance, *_ = fit.expected_with_variance(fun, profile=True)
+    if value.numpy().size != 1:
+        raise ValueError(
+            "An upper limit requires a mapping with exactly one output bin"
+        )
+    return value.numpy().item(), np.sqrt(variance.numpy().item())
+
+
+def do_asymptotic_limits(
+    args, fitter, ws, mapping=None, fit_data=False, data_variances=None
+):
+    names = list(fitter.parms.astype(str))
+    indices = [names.index(key) for key in args.asymptoticLimits]
+    if any(idx in fitter.frozen_indices for idx in indices):
+        raise ValueError("A parameter requested for a limit is frozen")
+    if not fitter.param_model.allowNegativeParam and any(
+        idx < fitter.param_model.npoi for idx in indices
+    ):
+        raise ValueError("Limits at zero require a linearly stored signal strength")
+
+    # Generate the null dataset at zero signal, irrespective of the starting
+    # value specified by the model. Condition nuisances and their auxiliary
+    # observations on the background-only fit when a dataset is available.
     fitter_asimov = copy.deepcopy(fitter)
-
+    fitter_asimov.snapshot_file = sibling_snapshot_path(fitter.snapshot_file, "asimov")
+    x = fitter_asimov.x.numpy()
+    x[indices] = 0
+    fitter_asimov.x.assign(x)
     if fit_data:
-        logger.info("Unconditional fit to real data")
-        fitter.set_nobs(data_values)
-        fitter.minimize()
+        frozen = list(fitter_asimov.frozen_params)
+        fitter_asimov.frozen_params.extend(fitter_asimov.parms[indices])
+        fitter_asimov.update_frozen_params()
+        if len(fitter_asimov.floating_indices):
+            fitter_asimov.minimize()
+        if not np.allclose(fitter_asimov.x.numpy()[indices], 0, atol=1e-10):
+            raise RuntimeError("The conditional fit moved a background-only parameter")
+        fitter_asimov.frozen_params = frozen
+        fitter_asimov.update_frozen_params()
+        if fitter_asimov.bbstat.enabled:
+            fitter_asimov._profile_beta()
+            fitter_asimov.bbstat.set_beta0(fitter_asimov.bbstat.beta)
 
-    # asymptotic limits (CLs)
-    #  see:
-    #  - combine tutorial https://indico.cern.ch/event/976099/contributions/4138520/
-    #  - paper: https://arxiv.org/abs/1007.1727
+    fitter_asimov.x0.assign(
+        tf.where(fitter_asimov.cw > 0, fitter_asimov.get_x(), fitter_asimov.x0)
+    )
+    fitter_asimov.set_nobs(fitter_asimov.expected_yield(), data_variances)
+    fitter_asimov.set_mcstat_asimov(True)
+    _postfit_cov(fitter_asimov)
+    if fit_data:
+        fitter.minimize()
+        _postfit_cov(fitter)
 
     clb_list = np.array([0.025, 0.16, 0.5, 0.84, 0.975])
-
-    # axes for output histogram: params, cls, clb
-    limits_shape = [len(args.asymptoticLimits), len(args.levels), len(clb_list)]
-    limits_obs_shape = [len(args.asymptoticLimits), len(args.levels)]
-
-    limits = np.full(limits_shape, np.nan)
-    limits_obs = np.full(limits_obs_shape, np.nan)
-    limits_nll = np.full(limits_shape, np.nan)
-    limits_nll_obs = np.full(limits_obs_shape, np.nan)
-    for i, key in enumerate(args.asymptoticLimits):
-
-        if mapping is not None:
-            logger.info(f"Get the limit on the mapping")
-            fun = mapping.compute_flat
-
-            exp, exp_var, _0, _1, _2 = fitter_asimov.expected_with_variance(
-                fun,
-                profile=True,
-                compute_cov=False,
-                compute_global_impacts=False,
-                need_observables=True,
-                inclusive=True,
-            )
-            xbest = exp.numpy()[0]
-            xerr = exp_var.numpy()[0] ** 0.5
-
-            # for observed limit
-            exp, exp_var, _0, _1, _2 = fitter.expected_with_variance(
-                fun,
-                profile=True,
-                compute_cov=False,
-                compute_global_impacts=False,
-                need_observables=True,
-                inclusive=True,
-            )
-            xobs = exp.numpy()[0]
-            xobs_err = exp_var.numpy()[0] ** 0.5
-        else:
-            if key not in fitter.parms.astype(str):
-                raise RuntimeError(
-                    f"Can not compute asymptotic limits for parameter {key}, no such parameter found, parameters are: {fitter.parms.astype(str)}"
-                )
-            logger.info(f"Get the limit from the signal strength")
-            fun = None
-
-            idx = np.where(fitter.parms.astype(str) == key)[0][0]
-            if key in fitter.param_model.params[: fitter.param_model.npoi].astype(str):
-                is_poi = True
-                xbest = fitter_asimov.get_poi()[idx]
-                xobs = fitter.get_poi()[idx]
-            elif key in fitter.parms.astype(str):
-                is_poi = False
-                xbest = fitter_asimov.get_theta()[
-                    idx - fitter_asimov.param_model.nparams
-                ]
-                xobs = fitter.get_theta()[idx - fitter.param_model.nparams]
-
-            xerr = fitter_asimov.cov[idx, idx] ** 0.5
-
-            xbest = xbest.numpy()
-            xerr = xerr.numpy()
-
-            # for observed limit
-            val, grad, hess = fitter.loss_val_grad_hess()
-            edmval, cov = edmval_cov(grad, hess)
-            fitter.cov.assign(cov)
-            xobs_err = fitter.cov[idx, idx] ** 0.5
-
-            if is_poi and not args.allowNegativeParam:
-                xerr = 2 * xerr * xbest**0.5
-                xobs_err = 2 * xobs_err * xobs**0.5
-
-        logger.debug(f"Best fit {key} = {xbest} +/- {xerr}")
-
-        # this is the denominator of q for likelihood based limits
-        nllvalreduced_asimov = fitter_asimov.reduced_nll().numpy()
+    shape = (len(indices), len(args.levels))
+    limits = np.full((*shape, len(clb_list)), np.nan)
+    limits_obs = np.full(shape, np.nan)
+    limits_nll = np.full_like(limits, np.nan)
+    limits_nll_obs = np.full_like(limits_obs, np.nan)
+    fun = mapping.compute_flat if mapping is not None else None
+    for i, (key, idx) in enumerate(zip(args.asymptoticLimits, indices)):
+        xbest, xerr = _estimate(fitter_asimov, idx, fun)
+        if not np.isfinite(xerr) or xerr <= 0:
+            raise ValueError(f"No finite positive Asimov uncertainty for {key}")
         if fit_data:
-            # global minimum on data (unconditional fit, done above)
-            nllvalreduced = fitter.reduced_nll().numpy()
+            xobs, xobs_err = _estimate(fitter, idx, fun)
+        if "likelihood" in args.modes:
+            nll_asimov = float(fitter_asimov.reduced_nll())
+            factor_asimov = _mcstat_contour_factor(fitter_asimov, idx, fun)
+            if fit_data:
+                nll_obs = float(fitter.reduced_nll())
+                factor_obs = _mcstat_contour_factor(fitter, idx, fun)
 
         for j, cl_s in enumerate(args.levels):
-            logger.info(f" -- AsymptoticLimits ( CLs={round(cl_s*100,1):4.1f}% ) -- ")
-
-            # now we need to find the values for mu where q_{mu,A} = -2ln(L)
             for k, cl_b in enumerate(clb_list):
-                cl_sb = cl_s * cl_b
-                qmuA = (norm.ppf(cl_b) - norm.ppf(cl_sb)) ** 2
-                logger.debug(f"Find r with q_(r,A)=-2ln(L)/ln(L0) = {qmuA}")
-
                 if "gaussian" in args.modes:
-                    # Gaussian approximation
-                    r = xbest + xerr * qmuA**0.5
-                    logger.info(
-                        f"Expected (Gaussian) {round((cl_b)*100,1):4.1f}%: {key} < {r}"
+                    limits[i, j, k] = xbest + xerr * (
+                        norm.ppf(cl_b) - norm.ppf(cl_b * cl_s)
                     )
-                    limits[i, j, k] = r
-
                 if "likelihood" in args.modes:
-                    # Likelihood approximation
-                    r, _ = fitter_asimov.contour_scan(
-                        key, nllvalreduced_asimov, qmuA, signs=[1], fun=fun
+                    limits_nll[i, j, k] = (
+                        asymptotic_limits.compute_expected_likelihood_limit(
+                            fitter_asimov,
+                            nll_asimov,
+                            key,
+                            cl_s,
+                            cl_b,
+                            mu0=xbest,
+                            sigma=xerr,
+                            fun=fun,
+                            contour_factor=factor_asimov,
+                        )
                     )
-                    logger.info(
-                        f"Expected (Likelihood) {round((cl_b)*100,1):4.1f}%: {key} < {r}"
-                    )
-                    limits_nll[i, j, k] = r.item()
 
-            if "gaussian" in args.modes:
-                # Gaussian approximation
+            if "gaussian" in args.modes and fit_data:
                 limits_obs[i, j] = asymptotic_limits.compute_gaussian_limit(
-                    key, xobs, xobs_err, xerr, cl_s
+                    key, xobs, xobs_err, xerr, cl_s, mu0=xbest
                 )
-
             if "likelihood" in args.modes and fit_data:
-                # Likelihood approximation (covers both the parameter case
-                # fun=None and the channel/mapping case fun=mapping.compute_flat)
                 limits_nll_obs[i, j] = asymptotic_limits.compute_likelihood_limit(
                     fitter,
                     fitter_asimov,
-                    nllvalreduced,
-                    nllvalreduced_asimov,
+                    nll_obs,
+                    nll_asimov,
                     key,
                     cl_s,
+                    muhat=xobs,
+                    mu0=xbest,
+                    sigma=xerr,
                     fun=fun,
-                    r_init=(
-                        limits_obs[i, j]
-                        if (mapping is None and "gaussian" in args.modes)
-                        else None
-                    ),
-                    allow_negative=args.allowNegativeParam,
+                    contour_factor=factor_obs,
+                    contour_factor_asimov=factor_asimov,
                 )
 
     if "gaussian" in args.modes:
@@ -231,12 +225,13 @@ def do_asymptotic_limits(args, fitter, ws, data_values, mapping=None, fit_data=F
             base_name="gaussian_asymptoticLimits_expected",
         )
 
-        ws.add_limits_hist(
-            limits_obs,
-            args.asymptoticLimits,
-            args.levels,
-            base_name="gaussian_asymptoticLimits_observed",
-        )
+        if fit_data:
+            ws.add_limits_hist(
+                limits_obs,
+                args.asymptoticLimits,
+                args.levels,
+                base_name="gaussian_asymptoticLimits_observed",
+            )
 
     if "likelihood" in args.modes:
         ws.add_limits_hist(
@@ -247,17 +242,54 @@ def do_asymptotic_limits(args, fitter, ws, data_values, mapping=None, fit_data=F
             base_name="likelihood_asymptoticLimits_expected",
         )
 
-        ws.add_limits_hist(
-            limits_nll_obs,
-            args.asymptoticLimits,
-            args.levels,
-            base_name="likelihood_asymptoticLimits_observed",
-        )
+        if fit_data:
+            ws.add_limits_hist(
+                limits_nll_obs,
+                args.asymptoticLimits,
+                args.levels,
+                base_name="likelihood_asymptoticLimits_observed",
+            )
 
 
 def main():
     start_time = time.time()
     args = make_parser().parse_args()
+
+    # --nDevices/--devices come from the shared common_parser, but this script
+    # builds a plain Fitter and never calls make_fitter or pick_physical_gpus,
+    # so they would parse and then do nothing. Refuse rather than run a
+    # single-device fit for someone who asked for sharding precisely because a
+    # single device was not enough. Sharding is not simply unwired here: limits
+    # generate toys, and toyassign is one of the paths multi-device refuses
+    # (it runs over all bins on one device).
+    if getattr(args, "nDevices", 1) > 1:
+        raise Exception(
+            "--nDevices > 1 is not supported by rabbit_limit.py: limit scans "
+            "generate toys, and toy generation is not available in "
+            "multi-device mode. Run the limit single-device."
+        )
+    if getattr(args, "devices", None):
+        raise Exception(
+            "--devices is not supported by rabbit_limit.py: the selection is "
+            "applied by pick_physical_gpus, which this script never calls, so "
+            "the run would land on the default GPU instead of the one asked "
+            "for. Use CUDA_VISIBLE_DEVICES to pin the limit scan."
+        )
+
+    if not args.asymptoticLimits:
+        raise ValueError("Specify the parameter(s) to test with --asymptoticLimits")
+    if args.noHessian:
+        raise ValueError("Asymptotic limits require the postfit covariance")
+    if any(not 0 < level < 1 for level in args.levels):
+        raise ValueError("--levels must lie strictly between 0 and 1")
+    if args.constraints or args.regularization:
+        raise ValueError(
+            "Limit scans do not implement --constraints or --regularization"
+        )
+    if args.mapping and len(args.asymptoticLimits) != 1:
+        raise ValueError("Specify one generating parameter for a mapped upper limit")
+    if len(args.mapping) > 1:
+        raise ValueError("Specify one scalar mapping per limit run")
 
     if args.eager:
         tf.config.run_functions_eagerly(True)
@@ -277,6 +309,24 @@ def main():
     param_model = ph.load_models(model_specs, indata, **vars(args))
 
     ifitter = fitter.Fitter(indata, param_model, args, do_blinding=any(blinded_fits))
+
+    if any(blinded_fits):
+        # An observed limit in physical units would reveal a blinded result.
+        # A general mapping may depend on any of the blinded coordinates.
+        offsets = np.concatenate(
+            [
+                ifitter.blinding.values_poi_add,
+                np.zeros(param_model.npou),
+                ifitter.blinding.values_theta,
+            ]
+        )
+        tested = np.isin(ifitter.parms.astype(str), args.asymptoticLimits)
+        if np.any(offsets if args.mapping else offsets[tested]):
+            raise ValueError(
+                "Observed-data limits require unblinding the tested parameters "
+                "(all parameters for a mapping). Use --unblind or request "
+                "expected limits with -t -1."
+            )
 
     # mapping for observables and parameters
     if len(args.mapping) > 0:
@@ -312,7 +362,6 @@ def main():
         fit_time = []
 
         for i, ifit in enumerate(fits):
-            group = ["results"]
 
             if args.pseudoData is None:
                 datasets = zip([ifitter.indata.data_obs], [ifitter.indata.data_var])
@@ -329,14 +378,18 @@ def main():
 
             # loop over (pseudo)data sets
             for j, (data_values, data_variances) in enumerate(datasets):
+                group = ["results"]
 
                 ifitter.defaultassign()
+                limit_variances = data_variances
                 if ifit == -1:
                     group.append("asimov")
-                    ifitter.set_nobs(ifitter.expected_yield())
+                    # The background-only dataset is generated in do_asymptotic_limits.
                 else:
                     if ifit == 0:
-                        ifitter.set_nobs(data_values)
+                        # with its data variances, as the toys: the chi2
+                        # variances of --chisqVariance data (None: Poisson)
+                        ifitter.set_nobs(data_values, data_variances)
                     elif ifit >= 1:
                         group.append(f"toy{ifit}")
                         ifitter.toyassign(
@@ -347,31 +400,32 @@ def main():
                             data_mode=args.toysDataMode,
                             randomize_parameters=args.toysRandomizeParameters,
                         )
+                        if args.toysDataRandomize == "poisson":
+                            limit_variances = None
+                        elif args.toysDataRandomize == "normal" and ifitter.chisqFit:
+                            limit_variances = tf.identity(ifitter.varnobs)
 
                 if args.pseudoData is not None:
                     # label each pseudodata set
-                    if j == 0:
-                        group.append(indata.pseudodatanames[j])
-                    else:
-                        group[-1] = indata.pseudodatanames[j]
+                    group.append(indata.pseudodatanames[j])
 
                 ws.add_parms_hist(
                     values=ifitter.x,
-                    variances=tf.linalg.diag_part(ifitter.cov),
+                    variances=ifitter.var_prefit,
                     hist_name="parms_prefit",
                 )
 
                 prefit_time.append(time.time())
 
-                observations = data_values if ifit >= 0 else ifitter.expected_yield()
-
+                ifitter.set_blinding_offsets(blind=blinded_fits[i])
+                ifitter.set_mcstat_asimov(False)
                 do_asymptotic_limits(
                     args,
                     ifitter,
                     ws,
-                    data_values=observations,
                     mapping=mapping,
                     fit_data=ifit >= 0,
+                    data_variances=limit_variances,
                 )
                 fit_time.append(time.time())
 

@@ -8,7 +8,11 @@ package docstring in :mod:`rabbit.bbstat` for the high-level layout.
 import tensorflow as tf
 from wums import logging
 
-from rabbit.bbstat.formulas import solve_quad_eq
+from rabbit.bbstat.formulas import (
+    gamma_full_beta,
+    gamma_full_threshold_profile,
+    solve_quad_eq,
+)
 
 logger = logging.child_logger(__name__)
 
@@ -42,7 +46,6 @@ class BinByBinStat:
         chisqFit,
         covarianceFit,
         data_cov_inv,
-        nobs_template,
     ):
         """
         Parameters
@@ -58,10 +61,6 @@ class BinByBinStat:
         data_cov_inv : tf.Tensor or None
             Inverse data covariance matrix (only used by covarianceFit +
             normal-additive to precompute the auxiliary LU decomposition).
-        nobs_template : tf.Tensor
-            Template tensor with the same shape and dtype as
-            ``Fitter.nobs``; used to size the per-bin ``nbeta`` Variable
-            in the gamma + full mode.
         """
         self.indata = indata
         self.dtype = indata.dtype
@@ -72,6 +71,19 @@ class BinByBinStat:
         self.enabled = not options.noBinByBinStat
         self.binByBinStatMode = options.binByBinStatMode
         self.minBBKstat = getattr(options, "minBBKstat", 0.0)
+        self.dynamic = self.enabled and getattr(options, "binByBinStatDynamic", False)
+
+        if self.dynamic:
+            if self.binByBinStatMode != "lite":
+                raise ValueError(
+                    "--binByBinStatDynamic only applies to --binByBinStatMode "
+                    "lite; full mode already scales each process's variance "
+                    "with its yield"
+                )
+            if indata.sumw2.ndim < 2:
+                raise ValueError(
+                    "--binByBinStatDynamic needs per-process sumw2 in the input"
+                )
 
         if options.binByBinStatType == "automatic":
             if covarianceFit:
@@ -133,8 +145,6 @@ class BinByBinStat:
         # and from the β scaling. Defaults to None (no per-process axis).
         self.proc_zero_var_mask = None
 
-        # Optional: gamma+full uses a per-bin Newton iterate variable.
-        self.nbeta = None
         # Optional: covarianceFit + normal-additive precomputes an LU.
         self.betaauxlu = None
 
@@ -161,6 +171,16 @@ class BinByBinStat:
                     self.varbeta = self.indata.sumw2
                     self.sumw = self.indata.sumw
 
+            # sqrt(varbeta), computed once, outside the likelihood. This only
+            # matters under XLA: with jit_compile=True, tf.vectorized_map
+            # wraps its loop in a nested tf.function whose gradient is built
+            # for all of its inputs, captured constants included, so a sqrt
+            # of varbeta in the likelihood is differentiated. Its derivative
+            # is infinite where varbeta == 0 (a process without MC-stat
+            # uncertainty in a bin), and the Hessians come out NaN. The
+            # batched functions are not XLA-compiled; #216 describes native
+            # batching, which would let them be.
+            self.sbeta = tf.math.sqrt(self.varbeta)
             self.betamask = (self.varbeta == 0.0) | (self.sumw == 0.0)
             if self.minBBKstat > 0.0:
                 # Mask (bin, process) entries with effective MC stats below
@@ -193,17 +213,16 @@ class BinByBinStat:
                         "--binByBinStatMode full' is experimental and "
                         "results should be taken with care"
                     )
-                    self.nbeta = tf.Variable(
-                        tf.ones_like(nobs_template), trainable=True, name="nbeta"
-                    )
 
             elif self.binByBinStatType == "normal-additive":
                 # precompute decomposition of composite matrix to speed up
                 # calculation of profiled beta values
                 if covarianceFit:
-                    sbeta = tf.math.sqrt(self.varbeta[: self.indata.nbins])
+                    sbeta = self.sbeta[: self.indata.nbins]
 
-                    if self.binByBinStatMode == "lite":
+                    # with --binByBinStatDynamic sbeta changes with the
+                    # yields, so the composite matrix is solved per evaluation
+                    if self.binByBinStatMode == "lite" and not self.dynamic:
                         sbeta = tf.linalg.LinearOperatorDiag(sbeta)
                         self.betaauxlu = tf.linalg.lu(
                             sbeta @ data_cov_inv @ sbeta
@@ -234,21 +253,58 @@ class BinByBinStat:
         elif self.binByBinStatType == "normal-additive":
             return tf.zeros(self.beta_shape, dtype=self.dtype)
 
+    @staticmethod
+    def log_beta0(values):
+        """log β0 as the gamma constraint uses it, with log 1 = 0 where β0 = 0.
+
+        It is the offset that gives the saturated likelihood, for numerical
+        precision in the minimizer; β0 = 0 entries carry no constraint.
+        """
+        values = tf.convert_to_tensor(values)
+        return tf.math.log(
+            tf.where(values == 0.0, tf.constant(1.0, dtype=values.dtype), values)
+        )
+
+    def _constraint_centres(self, beta0=None, logbeta0=None):
+        """(β0, log β0): the stored ones, or a given β0 with its log β0
+        (log_beta0(β0) unless given too)."""
+        if beta0 is None:
+            if logbeta0 is not None:
+                raise ValueError("logbeta0 given without beta0")
+            return tf.convert_to_tensor(self.beta0), tf.convert_to_tensor(self.logbeta0)
+        beta0 = tf.convert_to_tensor(beta0)
+        if logbeta0 is None:
+            return beta0, self.log_beta0(beta0)
+        return beta0, tf.convert_to_tensor(logbeta0)
+
     def set_beta0(self, values):
         """Assign β0 and update the cached log β0 used in the gamma constraint."""
         self.beta0.assign(values)
-        # Compute offset for Gamma NLL improved numerical precision in the
-        # minimizer; the offset is chosen to give the saturated likelihood.
-        beta0safe = tf.where(
-            values == 0.0, tf.constant(1.0, dtype=values.dtype), values
-        )
-        self.logbeta0.assign(tf.math.log(beta0safe))
+        self.logbeta0.assign(self.log_beta0(values))
 
     def beta0_default_assign(self):
         self.set_beta0(self.default_beta0())
 
     def beta_default_assign(self):
         self.beta.assign(self.beta0)
+
+    def _constraint_width(self):
+        """Standard deviation of β under its constraint, at its minimum β = β0.
+
+        From :meth:`lbeta`: 1/sqrt(kstat) for normal-multiplicative
+        (0.5·kstat·(β - β0)²), 1 for normal-additive (0.5·(β - β0)², β in
+        units of sqrt(varbeta)), and sqrt(β0/kstat) for gamma (the inverse
+        square root of the curvature kstat·β0/β² of kstat·(β - β0·log β) at
+        β = β0). Masked entries of the multiplicative types have no
+        constraint (and a placeholder kstat): 0.
+        """
+        if self.binByBinStatType == "normal-additive":
+            return tf.ones_like(self.beta0)
+        if self.binByBinStatType == "normal-multiplicative":
+            width = tf.math.rsqrt(self.kstat)
+        else:
+            width = tf.sqrt(self.beta0 / self.kstat)
+        return tf.where(self.betamask, tf.zeros_like(width), width)
 
     @property
     def is_linear(self):
@@ -263,8 +319,23 @@ class BinByBinStat:
 
     # --- toy randomization -------------------------------------------------
 
+    def _keep_masked(self, values, kept):
+        """``values`` with the masked entries set to ``kept``, for the toys.
+
+        In the multiplicative types a masked entry (betamask: sumw2 == 0 or
+        sumw == 0, or below --minBBKstat) has no constraint and its β scales
+        nothing; its kstat is a placeholder 1. normal-additive does not use
+        betamask: there an entry with sumw == 0 but sumw2 > 0 shifts its bin,
+        and one with sumw2 == 0 shifts nothing whatever its β.
+        """
+        if self.binByBinStatType == "normal-additive":
+            return values
+        return tf.where(self.betamask, kept, values)
+
     def randomize_bayes(self):
         """Bayesian toy: randomize the *value* of β around β0.
+
+        Masked entries keep β = β0 (see :meth:`_keep_masked`).
 
         FIXME: only valid for β0 = β = 1 in the gamma case (which should
         always hold when throwing toys).
@@ -283,48 +354,45 @@ class BinByBinStat:
                 / self.kstat
             )
             betagen = tf.where(self.kstat == 0.0, 0.0, betagen)
-            self.beta.assign(betagen)
         else:
-            if self.binByBinStatType == "normal-multiplicative":
-                stddev_beta0 = tf.sqrt(self.varbeta)
-            elif self.binByBinStatType == "normal-additive":
-                stddev_beta0 = tf.ones_like(self.beta0)
-            self.beta.assign(
-                tf.random.normal(
-                    shape=[],
-                    mean=self.beta0,
-                    stddev=stddev_beta0,
-                    dtype=self.beta.dtype,
-                )
+            betagen = tf.random.normal(
+                shape=tf.shape(self.beta0),
+                mean=self.beta0,
+                stddev=self._constraint_width(),
+                dtype=self.beta.dtype,
             )
+        self.beta.assign(self._keep_masked(betagen, self.beta0))
 
     def randomize_postfit(self):
-        """Postfit toy: randomize β around β0 using a normal with stddev
-        ``sqrt(varbeta)``.
+        """Starting-point toy: randomize β around β0 with a normal of the
+        width of its constraint (:meth:`_constraint_width`), independently
+        per entry.
 
         Used by :meth:`Fitter.toyassign` when ``randomize_parameters=True``
-        — i.e., when the toy-throwing routine wants to perturb β alongside
-        the fit parameters ``x``. No-op when BBB is disabled.
-
-        Note: type-agnostic (unlike :meth:`randomize_bayes`); always uses
-        the normal-multiplicative-form stddev. Preserves the legacy
-        behaviour from ``Fitter.toyassign`` and is correct in expectation
-        for ``normal-multiplicative``; the gamma and normal-additive cases
-        re-use the same approximation as before.
+        (--toysRandomizeParameters), which randomizes the starting values of
+        the fit parameters ``x`` alike. A profiled fit does not read the
+        starting β; the predictions without profiling (e.g. the prefit
+        histograms of the toy) do. For gamma the normal can draw β < 0 where
+        kstat·β0 is small (probability Φ(-sqrt(kstat·β0))). No-op when BBB
+        is disabled.
         """
         if not self.enabled:
             return
         self.beta.assign(
             tf.random.normal(
-                shape=[],
+                shape=tf.shape(self.beta0),
                 mean=self.beta0,
-                stddev=tf.sqrt(self.varbeta),
+                stddev=self._constraint_width(),
                 dtype=self.beta.dtype,
             )
         )
 
     def randomize_frequentist(self):
         """Frequentist toy: randomize the *constraint minimum* β0 around β.
+
+        Masked entries keep the default β0 (see :meth:`_keep_masked`): their
+        kstat is a placeholder, and full mode's profile counts a masked
+        process's yield as β0 · norm while the prediction keeps norm.
 
         FIXME: only valid for β0 = β = 1 in the gamma case.
         """
@@ -345,24 +413,18 @@ class BinByBinStat:
                 tf.constant(0.0, dtype=self.kstat.dtype),
                 beta0gen,
             )
-            self.set_beta0(beta0gen)
         else:
-            if self.binByBinStatType == "normal-multiplicative":
-                stddev_beta = tf.sqrt(self.varbeta)
-            elif self.binByBinStatType == "normal-additive":
-                stddev_beta = tf.ones_like(self.beta)
-            self.set_beta0(
-                tf.random.normal(
-                    shape=[],
-                    mean=self.beta,
-                    stddev=stddev_beta,
-                    dtype=self.beta.dtype,
-                )
+            beta0gen = tf.random.normal(
+                shape=tf.shape(self.beta),
+                mean=self.beta,
+                stddev=self._constraint_width(),
+                dtype=self.beta.dtype,
             )
+        self.set_beta0(self._keep_masked(beta0gen, self.default_beta0()))
 
     # --- constraint NLL term -----------------------------------------------
 
-    def lbeta(self, beta, full_nll=False):
+    def lbeta(self, beta, full_nll=False, beta0=None, logbeta0=None):
         """Constraint-NLL contribution from the β nuisance.
 
         Returns ``None`` when BBB is disabled. Otherwise returns the scalar
@@ -371,11 +433,15 @@ class BinByBinStat:
         on β/β0 are dropped — this is the variant used inside the
         minimizer; ``full_nll=True`` adds them back, e.g. for absolute
         likelihood reporting).
+
+        ``beta0`` / ``logbeta0``: the constraint centres (default the stored
+        ``self.beta0`` / ``self.logbeta0``), e.g. one toy's randomized β0;
+        ``logbeta0`` defaults to ``log_beta0(beta0)`` for a given ``beta0``.
         """
         if not self.enabled:
             return None
 
-        beta0 = self.beta0
+        beta0, logbeta0 = self._constraint_centres(beta0, logbeta0)
         if self.binByBinStatType == "gamma":
             kstat = self.kstat
             betasafe = tf.where(beta0 == 0.0, tf.constant(1.0, dtype=beta.dtype), beta)
@@ -389,9 +455,7 @@ class BinByBinStat:
                     -kstat * beta0 * logbeta + kstat * beta + lgammaalpha + alphalntheta
                 )
             else:
-                lbeta = -kstat * beta0 * (logbeta - self.logbeta0) + kstat * (
-                    beta - beta0
-                )
+                lbeta = -kstat * beta0 * (logbeta - logbeta0) + kstat * (beta - beta0)
 
         elif self.binByBinStatType == "normal-multiplicative":
             kstat = self.kstat
@@ -430,9 +494,71 @@ class BinByBinStat:
         """
         if not self.enabled:
             return False
-        if self.binByBinStatMode == "full":
+        if self.binByBinStatMode == "full" or self.dynamic:
             return True
         return self.proc_zero_var_mask is not None
+
+    def _dynamic_variance(self, norm):
+        """Per-bin MC-stat variance at the current per-process yields.
+
+        Each process keeps its nominal relative variance
+        ``sumw2 / sumw²``, so ``V = Σ_p sumw2_p · (n_p / sumw_p)²``. An
+        entry with ``sumw == 0`` but ``sumw2 > 0`` keeps its nominal
+        absolute variance. Zero-variance processes contribute nothing.
+        """
+        nrows = norm.shape[0]
+        sumw = self.indata.sumw[:nrows]
+        sumw2 = self.indata.sumw2[:nrows]
+        nonzero = sumw != 0.0
+        ratio = tf.where(
+            nonzero, norm / tf.where(nonzero, sumw, tf.ones_like(sumw)), 1.0
+        )
+        return tf.reduce_sum(sumw2 * tf.square(ratio), axis=-1)
+
+    def _dynamic_scales(self, norm):
+        """θ-dependent factors that rescale the effect of β on the yields.
+
+        The constraint on β stays the nominal one; the dependence on the
+        current yields enters only through how β moves them, as in
+        Combine's CMSHistErrorPropagator. Returns ``(sbeta, s)`` per row of
+        ``norm``:
+
+        - ``sbeta = sqrt(V)`` is the absolute uncertainty used by the
+          normal-additive type in place of ``sqrt(varbeta)``.
+        - ``s`` is used by the multiplicative types: the finite-variance
+          yield becomes ``n_active · (1 + s·(β - 1))``, so that with the
+          nominal constraint width ``1/sqrt(kstat)`` its variance is ``V``.
+          ``s == 1`` at the nominal yields.
+
+        Where ``V`` or ``n_active`` is not positive, or the bin is masked,
+        the factors fall back to the static ones (``s = 1``,
+        ``sbeta = sqrt(varbeta)``).
+        """
+        nrows = norm.shape[0]
+        var = self._dynamic_variance(norm)
+        kstat = self.kstat[:nrows]
+        betamask = self.betamask[:nrows]
+
+        var_ok = var > 0.0
+        var_safe = tf.where(var_ok, var, tf.ones_like(var))
+        sbeta = tf.where(var_ok, tf.sqrt(var_safe), self.sbeta[:nrows])
+
+        if self.proc_zero_var_mask is not None:
+            zv_mask = self.proc_zero_var_mask[:nrows]
+            n_active = tf.reduce_sum(
+                tf.where(zv_mask, tf.zeros_like(norm), norm), axis=-1
+            )
+        else:
+            n_active = tf.reduce_sum(norm, axis=-1)
+        s_ok = var_ok & (n_active > 0.0) & ~betamask
+        n_active_safe = tf.where(s_ok, n_active, tf.ones_like(n_active))
+        s = tf.where(
+            s_ok,
+            tf.sqrt(kstat * tf.where(s_ok, var_safe, tf.ones_like(var)))
+            / n_active_safe,
+            tf.ones_like(n_active),
+        )
+        return sbeta, s
 
     def profile_and_apply(
         self,
@@ -445,22 +571,46 @@ class BinByBinStat:
         profile=True,
         compute_norm=False,
         full=True,
+        fixed_beta=None,
+        add_ubeta=True,
+        beta0=None,
+        logbeta0=None,
     ):
         """Profile β (when ``profile=True``) and apply it to ``nexp`` / ``norm``.
 
         Returns ``(nexp, norm, beta)`` where ``beta`` is the (possibly
         profiled) β tensor. When BBB is disabled, returns the inputs
         untouched and ``beta=None``.
+
+        ``fixed_beta``: the β applied when not profiling (default the stored
+        ``self.beta``). ``add_ubeta``: add the dummy ``ubeta`` through which
+        callers differentiate by β; off for predictions whose β is not the
+        fit's (the MC-stat de-biasing's half terms). ``beta0`` / ``logbeta0``:
+        the constraint centres the profiled β is solved for (default the
+        stored ``self.beta0`` / ``self.logbeta0``), e.g. one toy's randomized β0;
+        ``logbeta0`` defaults to ``log_beta0(beta0)`` for a given ``beta0``.
         """
         if not self.enabled:
             return nexp, norm, None
+
+        if self.dynamic:
+            sbeta_dyn, s_dyn = self._dynamic_scales(norm)
 
         if profile:
             # analytic solution for profiled barlow-beeston lite parameters for each combination
             # of likelihood and uncertainty form
 
+            # Read the observation Variables once: the gamma + full Newton
+            # loop must not capture resource handles, which
+            # tf.vectorized_map cannot vectorise under a ForwardAccumulator.
+            nobs = tf.convert_to_tensor(nobs)
+            lognobs = tf.convert_to_tensor(lognobs)
+            if varnobs is not None:
+                varnobs = tf.convert_to_tensor(varnobs)
+            beta0_all, logbeta0_all = self._constraint_centres(beta0, logbeta0)
+
             nexp_profile = nexp[: self.indata.nbins]
-            beta0 = self.beta0[: self.indata.nbins]
+            beta0 = beta0_all[: self.indata.nbins]
 
             # In lite mode, split nexp_profile into per-bin sums over
             # processes with finite variance (sumw2 > 0) and zero variance
@@ -481,6 +631,15 @@ class BinByBinStat:
                 n_active = nexp_profile
                 n_zero_var = tf.zeros_like(nexp_profile)
 
+            if self.dynamic and self.binByBinStatType != "normal-additive":
+                # The finite-variance yield n_active·(1 + s·(β - 1)) is
+                # affine in β, so it is written in the same form as above:
+                # a β-independent part plus a part scaled by β. The lite
+                # formulas below then apply unchanged.
+                s = s_dyn[: self.indata.nbins]
+                n_zero_var = n_zero_var + n_active * (1.0 - s)
+                n_active = n_active * s
+
             # Safe denominator for formulas that divide by n_active; bins with
             # n_active == 0 will be overridden by betamask afterwards.
             n_active_safe = tf.where(n_active > 0, n_active, tf.ones_like(n_active))
@@ -489,6 +648,11 @@ class BinByBinStat:
             kstat = self.kstat[: self.indata.nbins]
             betamask = self.betamask[: self.indata.nbins]
             varbeta = self.varbeta[: self.indata.nbins]
+            if self.dynamic:
+                sbeta_profile = sbeta_dyn[: self.indata.nbins]
+                varbeta = tf.square(sbeta_profile)
+            else:
+                sbeta_profile = self.sbeta[: self.indata.nbins]
 
             if self.chisqFit:
                 if self.binByBinStatType == "gamma":
@@ -500,7 +664,7 @@ class BinByBinStat:
                         beta = solve_quad_eq(abeta, bbeta, cbeta)
                     elif self.binByBinStatMode == "full":
                         norm_profile = norm[: self.indata.nbins]
-                        logbeta0 = self.logbeta0[: self.indata.nbins]
+                        logbeta0 = logbeta0_all[: self.indata.nbins]
 
                         # Minimum total expected yield for which all betas are
                         # positive. Optimise in log-space u = log(x - threshold)
@@ -511,58 +675,87 @@ class BinByBinStat:
                         # gradient gives 0*(-inf) = NaN. Use a dummy norm=1
                         # for betamask bins so the division is finite, then
                         # set those entries to +inf to exclude them from the
-                        # min.
+                        # min. The same for an entry whose template is zero
+                        # although it is not masked: an MC-stat fold half with
+                        # no events of the process (its beta is beta0 anyway).
+                        zero_norm = betamask | (norm_profile == 0.0)
                         norm_thresh = tf.where(
-                            betamask, tf.ones_like(norm_profile), norm_profile
+                            zero_norm, tf.ones_like(norm_profile), norm_profile
                         )
                         f_thresh = tf.where(
-                            betamask,
+                            zero_norm,
                             tf.fill(
                                 tf.shape(kstat),
                                 tf.cast(float("inf"), kstat.dtype),
                             ),
                             kstat / norm_thresh,
                         )
-                        threshold = nobs - varnobs * tf.reduce_min(f_thresh, axis=1)
+                        # a bin with no unmasked non-zero template (e.g. an
+                        # MC-stat half empty for every process) has no
+                        # constraint: every beta is beta0, any finite threshold
+                        min_f = tf.reduce_min(f_thresh, axis=1)
+                        min_f = tf.where(
+                            tf.math.is_inf(min_f), tf.zeros_like(min_f), min_f
+                        )
+                        threshold = nobs - varnobs * min_f
 
-                        # Initialise nbeta in log-space.
-                        self.nbeta.assign(tf.zeros_like(nobs))
+                        # zero centres can put the minimum on the threshold,
+                        # which the Newton solve does not reach
+                        on_threshold, beta_threshold, newton_beta0 = (
+                            gamma_full_threshold_profile(
+                                kstat,
+                                beta0,
+                                norm_profile,
+                                betamask,
+                                zero_norm,
+                                f_thresh,
+                                threshold,
+                            )
+                        )
 
                         # solving nbeta numerically using newtons method
-                        # (does not work with forward differentiation i.e.
-                        # use --globalImpacts with --globalImpactsDisableJVP)
-                        def fnll_nbeta(u):
-                            x = threshold + tf.exp(u)
+                        def fnll_nbeta(u, t):
+                            x = t["threshold"] + tf.exp(u)
                             den = (
-                                kstat + ((x - nobs) / varnobs)[..., None] * norm_profile
+                                t["kstat"]
+                                + ((x - t["nobs"]) / t["varnobs"])[..., None]
+                                * t["norm_profile"]
                             )
-                            beta = kstat * beta0 / den
-                            beta = tf.where(betamask, beta0, beta)
+                            beta = gamma_full_beta(t["kstat"], t["beta0"], den)
+                            beta = tf.where(betamask, t["beta0"], beta)
                             betasafe = tf.where(
-                                beta0 == 0.0,
+                                t["beta0"] == 0.0,
                                 tf.constant(1.0, dtype=beta.dtype),
                                 beta,
                             )
                             logbeta = tf.math.log(betasafe)
-                            new_nexp = tf.reduce_sum(beta * norm_profile, axis=-1)
-                            ln = 0.5 * (new_nexp - nobs) ** 2 / varnobs
+                            new_nexp = tf.reduce_sum(beta * t["norm_profile"], axis=-1)
+                            # tf.square, not **2: the Hessian differentiates
+                            # this three times (through the implicit Newton
+                            # step), and the third derivative of r**2 is NaN
+                            # at r == 0, i.e. a bin the profile fits exactly.
+                            ln = 0.5 * tf.square(new_nexp - t["nobs"]) / t["varnobs"]
                             lbeta = tf.reduce_sum(
-                                kstat * (beta - beta0)
-                                - kstat * beta0 * (logbeta - logbeta0),
+                                t["kstat"] * (beta - t["beta0"])
+                                - t["kstat"] * t["beta0"] * (logbeta - t["logbeta0"]),
                                 axis=-1,
                             )
                             return ln + lbeta
 
                         beta = self._newton_solve_nbeta(
                             fnll_nbeta=fnll_nbeta,
-                            kstat=kstat,
-                            beta0=beta0,
-                            norm_profile=norm_profile,
-                            nobs=nobs,
-                            varnobs=varnobs,
-                            threshold=threshold,
+                            inputs=dict(
+                                threshold=threshold,
+                                kstat=kstat,
+                                beta0=newton_beta0,
+                                logbeta0=logbeta0,
+                                norm_profile=norm_profile,
+                                nobs=nobs,
+                                varnobs=varnobs,
+                            ),
                             chisq_fit=True,
                         )
+                        beta = tf.where(on_threshold[:, None], beta_threshold, beta)
 
                     beta = tf.where(betamask, beta0, beta)
                 elif self.binByBinStatType == "normal-multiplicative":
@@ -594,7 +787,7 @@ class BinByBinStat:
                         )
                         beta = tf.where(betamask, beta0, beta)
                 elif self.binByBinStatType == "normal-additive":
-                    sbeta = tf.math.sqrt(varbeta)
+                    sbeta = sbeta_profile
                     if self.binByBinStatMode == "lite":
                         beta = (sbeta * (nobs - nexp_profile) + varnobs * beta0) / (
                             varnobs + varbeta
@@ -663,16 +856,23 @@ class BinByBinStat:
                         )
                         beta = tf.where(betamask, beta0, beta)
                 elif self.binByBinStatType == "normal-additive":
-                    sbeta = tf.math.sqrt(varbeta)
+                    sbeta = sbeta_profile
                     if self.binByBinStatMode == "lite":
                         sbeta_m = tf.linalg.LinearOperatorDiag(sbeta)
-                        beta = tf.linalg.lu_solve(
-                            *self.betaauxlu,
+                        rhs = (
                             sbeta_m
                             @ self.data_cov_inv
                             @ ((nobs - nexp_profile)[:, None])
-                            + beta0[:, None],
+                            + beta0[:, None]
                         )
+                        if self.dynamic:
+                            A = sbeta_m @ self.data_cov_inv @ sbeta_m + tf.eye(
+                                self.data_cov_inv.shape[0],
+                                dtype=self.data_cov_inv.dtype,
+                            )
+                            beta = tf.linalg.solve(A, rhs)
+                        else:
+                            beta = tf.linalg.lu_solve(*self.betaauxlu, rhs)
                         beta = tf.squeeze(beta, axis=-1)
                     elif self.binByBinStatMode == "full":
                         # first solve for sum of processes
@@ -711,67 +911,90 @@ class BinByBinStat:
                         beta = solve_quad_eq(abeta, bbeta, cbeta)
                     elif self.binByBinStatMode == "full":
                         norm_profile = norm[: self.indata.nbins]
-                        logbeta0 = self.logbeta0[: self.indata.nbins]
+                        logbeta0 = logbeta0_all[: self.indata.nbins]
 
                         # Minimum total expected yield for which all betas are
                         # positive. Optimise in log-space u = log(x - threshold)
                         # so that x = threshold + exp(u) > threshold for any
                         # real u, guaranteeing den > 0 and beta > 0 without any
                         # clipping. Protect against zero norm_profile for
-                        # masked processes (see chisqFit branch above).
+                        # masked processes (see chisqFit branch above), and
+                        # for an unmasked entry with a zero template (an MC-stat
+                        # fold half with no events of the process).
+                        zero_norm = betamask | (norm_profile == 0.0)
                         norm_thresh = tf.where(
-                            betamask, tf.ones_like(norm_profile), norm_profile
+                            zero_norm, tf.ones_like(norm_profile), norm_profile
                         )
-                        f_thresh = tf.where(
-                            betamask,
+                        ratio = tf.where(
+                            zero_norm,
                             tf.fill(
                                 tf.shape(kstat),
                                 tf.cast(float("inf"), kstat.dtype),
                             ),
-                            1.0 + kstat / norm_thresh,
+                            kstat / norm_thresh,
                         )
-                        threshold = nobs / tf.reduce_min(f_thresh, axis=1)
+                        threshold = nobs / tf.reduce_min(1.0 + ratio, axis=1)
 
-                        # Initialise nbeta in log-space from the current
-                        # nexp_profile.
-                        self.nbeta.assign(tf.zeros_like(nobs))
+                        # zero centres can put the minimum on the threshold,
+                        # which the Newton solve does not reach
+                        on_threshold, beta_threshold, newton_beta0 = (
+                            gamma_full_threshold_profile(
+                                kstat,
+                                beta0,
+                                norm_profile,
+                                betamask,
+                                zero_norm,
+                                ratio,
+                                threshold,
+                            )
+                        )
 
-                        def fnll_nbeta(u):
-                            x = threshold + tf.exp(u)
-                            den = (1 - nobs / x)[..., None] * norm_profile + kstat
-                            beta = kstat * beta0 / den
-                            beta = tf.where(betamask, beta0, beta)
+                        def fnll_nbeta(u, t):
+                            x = t["threshold"] + tf.exp(u)
+                            den = (1 - t["nobs"] / x)[..., None] * t[
+                                "norm_profile"
+                            ] + t["kstat"]
+                            beta = gamma_full_beta(t["kstat"], t["beta0"], den)
+                            beta = tf.where(betamask, t["beta0"], beta)
                             betasafe = tf.where(
-                                beta0 == 0.0,
+                                t["beta0"] == 0.0,
                                 tf.constant(1.0, dtype=beta.dtype),
                                 beta,
                             )
                             logbeta = tf.math.log(betasafe)
-                            new_nexp = tf.reduce_sum(beta * norm_profile, axis=-1)
+                            new_nexp = tf.reduce_sum(beta * t["norm_profile"], axis=-1)
                             nexpsafe = tf.where(
-                                nobs == 0.0,
+                                t["nobs"] == 0.0,
                                 tf.constant(1.0, dtype=new_nexp.dtype),
                                 new_nexp,
                             )
                             lognexp = tf.math.log(nexpsafe)
-                            ln = new_nexp - nobs - nobs * (lognexp - lognobs)
+                            ln = (
+                                new_nexp
+                                - t["nobs"]
+                                - t["nobs"] * (lognexp - t["lognobs"])
+                            )
                             lbeta = tf.reduce_sum(
-                                kstat * (beta - beta0)
-                                - kstat * beta0 * (logbeta - logbeta0),
+                                t["kstat"] * (beta - t["beta0"])
+                                - t["kstat"] * t["beta0"] * (logbeta - t["logbeta0"]),
                                 axis=-1,
                             )
                             return ln + lbeta
 
                         beta = self._newton_solve_nbeta(
                             fnll_nbeta=fnll_nbeta,
-                            kstat=kstat,
-                            beta0=beta0,
-                            norm_profile=norm_profile,
-                            nobs=nobs,
-                            varnobs=None,
-                            threshold=threshold,
+                            inputs=dict(
+                                threshold=threshold,
+                                kstat=kstat,
+                                beta0=newton_beta0,
+                                logbeta0=logbeta0,
+                                norm_profile=norm_profile,
+                                nobs=nobs,
+                                lognobs=lognobs,
+                            ),
                             chisq_fit=False,
                         )
+                        beta = tf.where(on_threshold[:, None], beta_threshold, beta)
 
                     beta = tf.where(betamask, beta0, beta)
                 elif self.binByBinStatType == "normal-multiplicative":
@@ -808,7 +1031,7 @@ class BinByBinStat:
                         )
                         beta = tf.where(betamask, beta0, beta)
                 elif self.binByBinStatType == "normal-additive":
-                    sbeta = tf.math.sqrt(varbeta)
+                    sbeta = sbeta_profile
                     if self.binByBinStatMode == "lite":
                         abeta = sbeta
                         abeta = tf.where(
@@ -830,15 +1053,19 @@ class BinByBinStat:
                         beta = beta0 + (nobs / nbeta - 1)[..., None] * sbeta
 
             if self.indata.nbinsmasked:
-                beta = tf.concat([beta, self.beta0[self.indata.nbins :]], axis=0)
+                beta = tf.concat([beta, beta0_all[self.indata.nbins :]], axis=0)
         else:
-            beta = self.beta
+            beta = self.beta if fixed_beta is None else fixed_beta
 
         # Add dummy tensor to allow convenient differentiation by beta even
         # when profiling
-        beta = beta + self.ubeta
+        if add_ubeta:
+            beta = beta + self.ubeta
 
         betasel = beta[: nexp.shape[0]]
+        if self.dynamic and self.binByBinStatType != "normal-additive":
+            # the constraint acts on β; the yields see 1 + s·(β - 1)
+            betasel = 1.0 + s_dyn * (betasel - 1.0)
 
         if self.binByBinStatType in ["gamma", "normal-multiplicative"]:
             betamask = self.betamask[: nexp.shape[0]]
@@ -876,8 +1103,10 @@ class BinByBinStat:
                         betamask[..., None], norm, betasel[..., None] * norm
                     )
         elif self.binByBinStatType == "normal-additive":
-            varbeta = self.varbeta[: nexp.shape[0]]
-            sbeta = tf.math.sqrt(varbeta)
+            if self.dynamic:
+                sbeta = sbeta_dyn
+            else:
+                sbeta = self.sbeta[: nexp.shape[0]]
             if self.binByBinStatMode == "full":
                 norm = norm + sbeta * betasel
                 nexp = tf.reduce_sum(norm, -1)
@@ -912,73 +1141,75 @@ class BinByBinStat:
 
     # --- gamma + full Newton helper ---------------------------------------
 
-    def _newton_solve_nbeta(
-        self,
-        *,
-        fnll_nbeta,
-        kstat,
-        beta0,
-        norm_profile,
-        nobs,
-        varnobs,
-        threshold,
-        chisq_fit,
-    ):
+    def _newton_solve_nbeta(self, *, fnll_nbeta, inputs, chisq_fit):
         """Numerical profile of β for the gamma + full mode.
 
         Uses Newton iteration on the per-bin scalar ``nbeta`` (in
         log-space ``u = log(x - threshold)``) to find the joint
         minimum of the data NLL + γ-constraint, then performs one
         differentiable Newton step at the converged value to restore
-        ``du*/dz`` gradients otherwise lost through
-        ``tf.Variable.assign_sub``.
-        """
+        the ``du*/dz`` gradients.
 
-        def val_grad_hess_nbeta():
+        ``fnll_nbeta(u, inputs)`` must take every tensor it depends on
+        through the ``inputs`` dict. The loop runs on stop-gradient copies,
+        so that no enclosing GradientTape or ForwardAccumulator records it:
+        a recorded loop would keep the intermediates of every iteration
+        for the backward pass (and across the vectorised directions of the
+        Hessian), and a captured tf.Variable cannot be vectorised by
+        tf.vectorized_map under a ForwardAccumulator (JVP global impacts).
+        """
+        inputs_stop = tf.nest.map_structure(tf.stop_gradient, inputs)
+
+        def val_grad_hess_nbeta(u):
             with tf.GradientTape() as t2:
+                t2.watch(u)
                 with tf.GradientTape() as t1:
-                    val = fnll_nbeta(self.nbeta)
-                grad = t1.gradient(val, self.nbeta)
-            hess = t2.gradient(grad, self.nbeta)
+                    t1.watch(u)
+                    val = fnll_nbeta(u, inputs_stop)
+                grad = t1.gradient(val, u)
+            hess = t2.gradient(grad, u)
             return val, grad, hess
 
-        def body(i, edm):
-            val, grad, hess = val_grad_hess_nbeta()
+        def body(i, u, edm):
+            val, grad, hess = val_grad_hess_nbeta(u)
             safe_hess = tf.maximum(hess, 1e-8)
             step = tf.clip_by_value(grad / safe_hess, -1.0, 1.0)
-            self.nbeta.assign_sub(step)
-            return i + 1, tf.reduce_max(0.5 * grad**2 / safe_hess)
+            return i + 1, u - step, tf.reduce_max(0.5 * grad**2 / safe_hess)
 
-        def cond(i, edm):
+        def cond(i, u, edm):
             return tf.logical_and(i < 50, edm > 1e-10)
 
+        nobs = inputs["nobs"]
         i0 = tf.constant(0)
-        edm0 = tf.constant(tf.float64.max)
+        u0 = tf.zeros_like(nobs)
+        edm0 = tf.constant(tf.float64.max, dtype=nobs.dtype)
         # XLA needs a static upper bound on loop iterations to allocate
         # fixed-size tensor lists when the HVP is jit_compile=True.
-        tf.while_loop(cond, body, loop_vars=(i0, edm0), maximum_iterations=50)
+        _, u, _ = tf.while_loop(
+            cond, body, loop_vars=(i0, u0, edm0), maximum_iterations=50
+        )
 
         # Implicit-function-theorem trick: one differentiable Newton step
-        # at the converged value restores du*/dz gradients otherwise lost
-        # through tf.Variable.assign_sub in the loop.
-        u_stop = tf.stop_gradient(self.nbeta)
+        # at the converged value restores the du*/dz gradients, which do
+        # not propagate through the loop.
+        u_stop = tf.stop_gradient(u)
         with tf.GradientTape() as t2_imp:
             t2_imp.watch(u_stop)
             with tf.GradientTape() as t1_imp:
                 t1_imp.watch(u_stop)
-                val_imp = fnll_nbeta(u_stop)
+                val_imp = fnll_nbeta(u_stop, inputs)
             grad_imp = t1_imp.gradient(val_imp, u_stop)
         hess_imp = t2_imp.gradient(grad_imp, u_stop)
         safe_hess_imp = tf.maximum(hess_imp, 1e-8)
         u_diff = u_stop - grad_imp / safe_hess_imp
 
-        x = threshold + tf.exp(u_diff)
+        kstat = inputs["kstat"]
+        beta0 = inputs["beta0"]
+        norm_profile = inputs["norm_profile"]
+        x = inputs["threshold"] + tf.exp(u_diff)
         if chisq_fit:
-            beta = (
-                kstat
-                * beta0
-                / (kstat + ((x - nobs) / varnobs)[..., None] * norm_profile)
-            )
+            varnobs = inputs["varnobs"]
+            den = kstat + ((x - nobs) / varnobs)[..., None] * norm_profile
         else:
-            beta = kstat * beta0 / ((1 - nobs / x)[..., None] * norm_profile + kstat)
-        return beta
+            den = (1 - nobs / x)[..., None] * norm_profile + kstat
+        return gamma_full_beta(kstat, beta0, den)

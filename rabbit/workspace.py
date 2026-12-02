@@ -13,13 +13,20 @@ axis_downUpVar = hist.axis.Regular(
 )
 
 
-def getGroupedImpactsAxes(indata, bin_by_bin_stat=False, per_process=False):
+def getGroupedImpactsAxes(
+    indata, bin_by_bin_stat=False, per_process=False, extra_groups=None
+):
     impact_names = list(indata.systgroups.astype(str))
     impact_names.append("stat")
     if bin_by_bin_stat:
         impact_names.append("binByBinStat")
         if per_process:
             impact_names.extend([f"binByBinStat{p}" for p in indata.procs.astype(str)])
+    # ParamModel-related columns (parameter groups for the traditional
+    # impacts, prior sources for the global impacts) are appended at the
+    # end, matching the column order produced by the impact calculations.
+    if extra_groups:
+        impact_names.extend(extra_groups)
     return hist.axis.StrCategory(impact_names, name="impacts")
 
 
@@ -55,17 +62,47 @@ class Workspace:
         self.noiidxs = fitter.indata.noiidxs
 
         # some information for the impact histograms
-        systs = list(fitter.indata.systs.astype(str))
         parms = list(fitter.parms.astype(str))
+        # The global impacts report a source per parameter over the whole
+        # vector (unconstrained params are exactly zero), same axis as the
+        # per-parameter (traditional) impacts.
         self.impact_axis = hist.axis.StrCategory(parms, name="impacts")
-        self.global_impact_axis = hist.axis.StrCategory(systs, name="impacts")
+        self.global_impact_axis = hist.axis.StrCategory(parms, name="impacts")
+        # ParamModel impact groups (e.g. SCETlib NP gamma_nu / F_eff) extend
+        # both the traditional and the global grouped axes.
+        param_impact_group_names = [
+            name for name, _ in fitter._resolved_param_impact_groups()
+        ]
+        # A de-biased fit's impacts decompose its CURVATURE covariance and append
+        # the variance the reported covariance adds to it as "mcStatDebias", plus
+        # the whole MC-statistical contribution "mcStat" (bin-by-bin stat and
+        # de-biasing in quadrature), so the groups add up to the reported
+        # uncertainty (the last columns from traditional_impacts.impacts_parms
+        # and global_impacts.global_impacts_parms).
+        extra_groups = list(param_impact_group_names)
+        if getattr(fitter, "mcstat_debias_active", False):
+            extra_groups += ["mcStatDebias", "mcStat"]
         self.grouped_impact_axis = getGroupedImpactsAxes(
-            fitter.indata, bin_by_bin_stat=fitter.bbstat.enabled, per_process=False
+            fitter.indata,
+            bin_by_bin_stat=fitter.bbstat.enabled,
+            per_process=False,
+            extra_groups=extra_groups,
         )
         self.grouped_global_impact_axis = getGroupedImpactsAxes(
             fitter.indata,
             bin_by_bin_stat=fitter.bbstat.enabled,
             per_process=fitter.bbstat.binByBinStatMode == "full",
+            extra_groups=extra_groups,
+        )
+        # The Gaussian global impacts propagate the data, constraint and beta0
+        # variances through the (de-biased) estimator, so the de-biasing changes
+        # their data-stat term itself rather than adding a separate one: no
+        # mcStatDebias / mcStat columns.
+        self.grouped_gaussian_global_impact_axis = getGroupedImpactsAxes(
+            fitter.indata,
+            bin_by_bin_stat=fitter.bbstat.enabled,
+            per_process=fitter.bbstat.binByBinStatMode == "full",
+            extra_groups=param_impact_group_names,
         )
 
         self.extension = "hdf5"
@@ -99,7 +136,7 @@ class Workspace:
             file_path = f"{parts[0]}_{postfix}.{parts[1]}"
         return file_path
 
-    def dump_obj(self, obj, key, mapping_key=None, channel=None):
+    def dump_obj(self, obj, key, mapping_key=None, channel=None, group=None):
         result = self.results
 
         if mapping_key is not None:
@@ -115,6 +152,13 @@ class Workspace:
             if channel not in result["channels"]:
                 result["channels"][channel] = {}
             result = result["channels"][channel]
+
+        # One further, freely-named level, so a second fit's results can sit
+        # beside the primary one under the same key names.
+        if group is not None:
+            if group not in result:
+                result[group] = {}
+            result = result[group]
 
         result[key] = obj
 
@@ -172,6 +216,7 @@ class Workspace:
         label=None,
         channel=None,
         mapping_key=None,
+        group=None,
         is_matrix=False,
         flow=False,
     ):
@@ -190,7 +235,7 @@ class Workspace:
                     variances = variances[start:stop]
 
         h = self.hist(name, axes, values, variances, label, flow=flow)
-        self.dump_hist(h, mapping_key, channel)
+        self.dump_hist(h, mapping_key, channel, group=group)
 
     def add_value(self, value, name, *args, **kwargs):
         self.dump_obj(value, name, *args, **kwargs)
@@ -203,6 +248,42 @@ class Workspace:
         self.add_value(float(chi2), "chi2" + postfix, mapping.key)
         if edmval is not None:
             self.add_value(float(edmval), "edmval" + postfix, mapping.key)
+
+    def add_minimizer_status(self, status, name="minimizer_status", *args, **kwargs):
+        """Store a :meth:`Fitter.minimizer_status` dict (no-op if ``None``)."""
+        if status is not None:
+            self.add_value(dict(status), name, *args, **kwargs)
+
+    @staticmethod
+    def _parms_axis(parms, name="parms"):
+        return hist.axis.StrCategory(
+            [p.decode() if isinstance(p, bytes) else str(p) for p in parms], name=name
+        )
+
+    def add_named_parms_hist(
+        self, values, parms, hist_name="parms", variances=None, **kwargs
+    ):
+        """Store a postfit parameter vector carrying its own parameter list,
+        for a fit whose model differs from the primary one."""
+        if variances is None:
+            variances = np.full(len(values), np.nan)
+        self.add_hist(
+            hist_name,
+            self._parms_axis(parms),
+            np.asarray(values),
+            variances=variances,
+            **kwargs,
+        )
+
+    def add_named_cov_hist(self, cov, parms, hist_name="cov", **kwargs):
+        """:meth:`add_cov_hist` for a fit with its own parameter list."""
+        self.add_hist(
+            hist_name,
+            [self._parms_axis(parms, "parms_x"), self._parms_axis(parms, "parms_y")],
+            cov,
+            is_matrix=True,
+            **kwargs,
+        )
 
     def add_observed_hists(
         self,
@@ -343,6 +424,54 @@ class Workspace:
             label=f"Likelihood scan for parameter {param}",
         )
 
+    def add_nll_scan_detail_hists(
+        self,
+        param,
+        scan_values,
+        detail,
+        fields,
+        base_name="nll_scan",
+    ):
+        """Per-scan-point parameter vectors and convergence diagnostics.
+
+        Written only under ``--scanSaveDetail``. Two hists:
+
+        ``<base_name>_params_<param>``  [scan, parms]
+            the full parameter vector at every scan point. ``nll_scan`` restores
+            the starting vector when it finishes, so without this the points it
+            visited are gone -- and reconstructing one costs a whole extra
+            constrained fit.
+
+        ``<base_name>_diag_<param>``    [scan, diagnostic]
+            ``edmval`` (Hessian-free, see
+            :meth:`Fitter.edmval_cov_rows_hessfree`), ``grad_max_abs``,
+            ``success``, ``status``, ``nit``, ``nfev``, ``wall_s``. Stored as
+            floats because a hist holds one dtype; ``success`` is 0.0/1.0 and the
+            counts are exact in float64 at these magnitudes.
+
+        The minimiser ``message`` strings are NOT stored: a hist cannot hold
+        them, they are redundant with ``status``, and ``status`` is the field
+        worth trending. They stay in the log.
+        """
+        axis_scan = hist.axis.StrCategory(
+            np.array(scan_values).astype(str), name="scan"
+        )
+        axis_parms = hist.axis.StrCategory(list(self.parms.astype(str)), name="parms")
+        self.add_hist(
+            f"{base_name}_params_{param}",
+            [axis_scan, axis_parms],
+            detail["x"],
+            label=f"Parameter values along the likelihood scan for {param}",
+        )
+
+        axis_diag = hist.axis.StrCategory(list(fields), name="diagnostic")
+        self.add_hist(
+            f"{base_name}_diag_{param}",
+            [axis_scan, axis_diag],
+            detail["diagnostics"],
+            label=f"Per-point minimiser diagnostics for the likelihood scan of {param}",
+        )
+
     def add_nll_scan2D_hist(
         self, param_tuple, scan_x, scan_y, nll_values, base_name="nll_scan2D"
     ):
@@ -401,7 +530,12 @@ class Workspace:
         )
 
     def add_impacts_hists(
-        self, impacts, impacts_grouped, base_name="impacts", global_impacts=False
+        self,
+        impacts,
+        impacts_grouped,
+        base_name="impacts",
+        global_impacts=False,
+        gaussian=False,
     ):
         # store impacts for all POIs and NOIs
         parms = np.concatenate(
@@ -411,11 +545,12 @@ class Workspace:
         # write out histograms
         axis_parms = hist.axis.StrCategory(parms, name="parms")
         axis_impacts = self.global_impact_axis if global_impacts else self.impact_axis
-        axis_impacts_grouped = (
-            self.grouped_global_impact_axis
-            if global_impacts
-            else self.grouped_impact_axis
-        )
+        if gaussian:
+            axis_impacts_grouped = self.grouped_gaussian_global_impact_axis
+        elif global_impacts:
+            axis_impacts_grouped = self.grouped_global_impact_axis
+        else:
+            axis_impacts_grouped = self.grouped_impact_axis
 
         self.add_hist(base_name, [axis_parms, axis_impacts], values=impacts)
 
@@ -543,7 +678,7 @@ class Workspace:
             if gaussian_impacts_grouped is not None:
                 self.add_hist(
                     f"{name}_gaussian_global_impacts_grouped",
-                    [*hist_axes, self.grouped_global_impact_axis],
+                    [*hist_axes, self.grouped_gaussian_global_impact_axis],
                     gaussian_impacts_grouped,
                     **opts,
                 )
@@ -569,12 +704,16 @@ class Workspace:
 
         return name, label
 
-    def add_1D_integer_hist(self, values, name_x, name_y):
+    def add_1D_integer_hist(self, values, name_x, name_y, **kwargs):
         axis_epoch = hist.axis.Integer(
             0, len(values), underflow=False, overflow=False, name=name_x
         )
         self.add_hist(
-            f"{name_x}_{name_y}", axis_epoch, values, label=f"{name_x} {name_y}"
+            f"{name_x}_{name_y}",
+            axis_epoch,
+            values,
+            label=f"{name_x} {name_y}",
+            **kwargs,
         )
 
     def write_meta(self, meta):

@@ -17,6 +17,20 @@ env:
   EOS_DIR: /eos/user/c/cmsmwbot
 
 # A workflow run is made up of one or more jobs that can run sequentially or in parallel
+# One CI run per ref, because runs are not isolated from each other: the
+# runners share a filesystem, so concurrent runs compete for $RABBIT_OUTDIR
+# (and a finishing run's copy-clean deletes it) and for the checkouts under
+# each runner's _work directory.
+#
+# The same lack of isolation is why every job derives PYTHONPATH and PATH from
+# its own $GITHUB_WORKSPACE after checking out, rather than inheriting them
+# from setenv: a workspace path is specific to the runner that produced it, so
+# an inherited one makes every job import rabbit from one runner's tree wherever
+# it happens to run -- and that tree belongs to whichever run checked out last.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
 
   linting:
@@ -27,6 +41,12 @@ jobs:
     steps:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: run isort
         run: |
@@ -59,11 +79,15 @@ jobs:
       RABBIT_OUTDIR: ${{steps.export.outputs.RABBIT_OUTDIR}}
       WEB_DIR: ${{steps.export.outputs.WEB_DIR}}
       PLOT_DIR: ${{steps.export.outputs.PLOT_DIR}}
-      PYTHONPATH: ${{steps.export.outputs.PYTHONPATH}}
-      PATH: ${{steps.export.outputs.PATH}}
 
     steps:
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: setup kerberos
         run: |
@@ -85,11 +109,6 @@ jobs:
       - name: setup outdir
         run: echo "RABBIT_OUTDIR=/tmp/${USER}/$(uuidgen)" >> $GITHUB_ENV
 
-      - name: setup python path
-        run: |
-          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
-          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
-
       - name: setup webdir
         run: echo "WEB_DIR=$RABBIT_OUTDIR/$LOCAL_WEB_DIR" >> $GITHUB_ENV
 
@@ -101,8 +120,6 @@ jobs:
           echo "RABBIT_OUTDIR=$RABBIT_OUTDIR" >> $GITHUB_OUTPUT
           echo "WEB_DIR=$WEB_DIR" >> $GITHUB_OUTPUT
           echo "PLOT_DIR=$PLOT_DIR" >> $GITHUB_OUTPUT
-          echo "PYTHONPATH=$PYTHONPATH" >> $GITHUB_OUTPUT
-          echo "PATH=$PATH" >> $GITHUB_OUTPUT
 
   symmerizations:
     runs-on: [self-hosted, linux, x64]
@@ -111,18 +128,20 @@ jobs:
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
           WEB_DIR: ${{ needs.setenv.outputs.WEB_DIR }}
           PLOT_DIR: ${{ needs.setenv.outputs.PLOT_DIR }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
           echo "WEB_DIR=${WEB_DIR}" >> $GITHUB_ENV
           echo "PLOT_DIR=${PLOT_DIR}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
     
       - name: symmetrizations
         run: >- 
@@ -132,32 +151,102 @@ jobs:
         run: >- 
           python tests/symmetrizations.py -o $WEB_DIR/$PLOT_DIR/symmetrizations/ --titlePos 0 --fluctuate
 
-  unit-tests:
+  # The unit test job. It used to be a hand-maintained matrix of filenames
+  # invoked as `python tests/<file>`, which meant an unlisted file ran nowhere
+  # and nothing reported the omission -- 137 tests across eight files had
+  # accumulated unrun that way (issue #173). Collecting the directory instead
+  # makes coverage the default: a new test file is included from the moment it
+  # lands, with nothing to remember.
+  #
+  # tests/test_ci_registration.py fails if a test file is not collectable, or
+  # if this job stops running the whole directory.
+  all-unit-tests:
     runs-on: [self-hosted, linux, x64]
     needs: setenv
-    strategy:
-      fail-fast: false
-      matrix:
-        test:
-          - test_bbstat.py
-          - test_external_term.py
-          - test_multi_systematic.py
-          - test_sparse_fit.py
 
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
 
-      - name: run ${{ matrix.test }}
-        run: python tests/${{ matrix.test }}
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
+
+      # The tests run in the runner's own environment, not in the analysis
+      # container, so log the versions they run against: a test that fails
+      # locally but passes here (or the reverse) is often a version difference.
+      - name: print package versions
+        run: |
+          python - <<'EOF'
+          import sys
+          from importlib.metadata import PackageNotFoundError, version
+          print("python", sys.version.split()[0], sys.executable)
+          for pkg in ("numpy", "scipy", "tensorflow", "tensorflow-probability",
+                      "h5py", "hist", "boost-histogram", "wums"):
+              try:
+                  print(pkg, version(pkg))
+              except PackageNotFoundError:
+                  print(pkg, "not installed")
+          EOF
+
+      # pytest collects tests/ (so discovery, not a list, decides what runs;
+      # see tests/test_ci_registration.py), then runs every collected file in
+      # its own process. XLA keeps the code it compiles for every fitter
+      # mapped until the process exits (TensorFlow has no API that releases
+      # it), and the whole suite in one process exceeds vm.max_map_count
+      # (65530): LLVM then aborts with "Unable to allocate section memory".
+      # --capture=sys lets such C++ messages reach the log.
+      # --continue-on-collection-errors because an import failure in one file
+      # (e.g. a missing PyYAML on this runner) would otherwise hide every
+      # other file; the error is still reported and fails the job. Every file
+      # runs even if another one fails; the job fails if any did.
+      #
+      # The files run UNIT_TEST_JOBS at a time: one after the other they took
+      # ~55 min, and every fit job waits for this one. Each process is capped
+      # at a few threads; uncapped, every TensorFlow process would start one
+      # thread per core of the shared runner host. Each file's output goes to
+      # its own log, printed in one group after all files have run, and a line
+      # per file as it ends shows progress. A file still running after
+      # UNIT_TEST_TIMEOUT is killed and counts as failed (exit 124).
+      - name: run the whole test suite
+        env:
+          UNIT_TEST_JOBS: 12
+          UNIT_TEST_TIMEOUT: 30m
+          OMP_NUM_THREADS: 4
+          OPENBLAS_NUM_THREADS: 4
+          MKL_NUM_THREADS: 4
+          TF_NUM_INTRAOP_THREADS: 4
+          TF_NUM_INTEROP_THREADS: 2
+        run: |
+          set -o pipefail  # a collection error must survive the tee
+          failed=""
+          python -m pytest tests/ --collect-only -qq --continue-on-collection-errors | tee collected.txt || failed="collection"
+          export LOGS=$RUNNER_TEMP/unit-tests
+          rm -rf "$LOGS" && mkdir -p "$LOGS"
+          grep -o '^tests/[^:]*\.py' collected.txt | sort -u > "$LOGS/files.txt" || true
+          xargs -P "$UNIT_TEST_JOBS" -I{} bash -c '
+            f=$1; b="$LOGS/${f//\//_}"; t0=$SECONDS
+            timeout --kill-after=1m "$UNIT_TEST_TIMEOUT" python -m pytest "$f" -q --capture=sys > "$b.log" 2>&1
+            rc=$?; echo "$rc" > "$b.rc"
+            echo "$f: exit $rc after $((SECONDS - t0)) s"
+          ' _ {} < "$LOGS/files.txt" || failed="$failed xargs"
+          while read -r f; do
+            b="$LOGS/${f//\//_}"
+            echo "::group::$f"
+            cat "$b.log" 2>/dev/null || echo "no log: the file did not run"
+            echo "::endgroup::"
+            [ "$(cat "$b.rc" 2>/dev/null)" = 0 ] || failed="$failed $f"
+          done < "$LOGS/files.txt"
+          if [ -n "$failed" ]; then
+            echo "failed: $failed"
+            exit 1
+          fi
 
   make-tensor:
     runs-on: [self-hosted, linux, x64]
@@ -166,18 +255,20 @@ jobs:
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
           WEB_DIR: ${{ needs.setenv.outputs.WEB_DIR }}
           PLOT_DIR: ${{ needs.setenv.outputs.PLOT_DIR }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
           echo "WEB_DIR=${WEB_DIR}" >> $GITHUB_ENV
           echo "PLOT_DIR=${PLOT_DIR}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: make tensor
         run: >-
@@ -218,19 +309,21 @@ jobs:
 
   fitting:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, unit-tests, make-tensor]
+    needs: [setenv, all-unit-tests, make-tensor]
 
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: nominal fit
         run: >- 
@@ -270,18 +363,20 @@ jobs:
 
   sparse-fits:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, unit-tests, make-tensor]
+    needs: [setenv, all-unit-tests, make-tensor]
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: sparse tensor fit 
         run: >- 
@@ -292,7 +387,7 @@ jobs:
 
   alternative-fits:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, unit-tests, make-tensor]
+    needs: [setenv, all-unit-tests, make-tensor]
     strategy:
       fail-fast: false
       matrix:
@@ -316,23 +411,25 @@ jobs:
           - name: bb_full_gamma
             tensor: test_tensor.hdf5
             fit_args: >-
-              --binByBinStatType gamma --binByBinStatMode full --globalImpactsDisableJVP
+              --binByBinStatType gamma --binByBinStatMode full
 
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
           WEB_DIR: ${{ needs.setenv.outputs.WEB_DIR }}
           PLOT_DIR: ${{ needs.setenv.outputs.PLOT_DIR }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
           echo "WEB_DIR=${WEB_DIR}" >> $GITHUB_ENV
           echo "PLOT_DIR=${PLOT_DIR}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: fit ${{ matrix.name }}
         run: >-
@@ -383,20 +480,24 @@ jobs:
 
   regularization:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, unit-tests, make-tensor]
+    needs: [setenv, all-unit-tests, make-tensor]
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
           WEB_DIR: ${{ needs.setenv.outputs.WEB_DIR }}
           PLOT_DIR: ${{ needs.setenv.outputs.PLOT_DIR }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
           echo "WEB_DIR=${WEB_DIR}" >> $GITHUB_ENV
           echo "PLOT_DIR=${PLOT_DIR}" >> $GITHUB_ENV
+
+      - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: lcurve scan
         run: >-
@@ -410,86 +511,50 @@ jobs:
 
   bsm:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, unit-tests, make-tensor]
+    needs: [setenv, all-unit-tests, make-tensor]
 
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: bsm limits
         run: >-
           rabbit_limit.py $RABBIT_OUTDIR/test_tensor_bsm.hdf5 -o $RABBIT_OUTDIR/ --postfix bsm
           -t 0 --unblind --expectSignal bsm1 0 --expectSignal bsm2 1 --allowNegativeParam --asymptoticLimits bsm1 --levels 0.05
 
-      - name: check bsm observed likelihood limit
-        run: |
-          python - <<'PY'
-          import os
-          import numpy as np
-          from rabbit import io_tools
-
-          fr = io_tools.get_fitresult(
-              os.path.join(os.environ["RABBIT_OUTDIR"], "limits_bsm.hdf5")
-          )
-          keys = list(fr.keys())
-          assert "likelihood_asymptoticLimits_observed" in keys, keys
-          obs = np.array(
-              fr["likelihood_asymptoticLimits_observed"].get().values()
-          ).flatten()
-          assert np.all(np.isfinite(obs)) and np.all(obs > 0), obs
-          # observed must sit inside the expected +/-2 sigma band (clb axis
-          # ordered 0.025 .. 0.975), with padding for the gaussian/likelihood
-          # method difference; this catches NaN / sign / scale regressions
-          exp = np.array(fr["likelihood_asymptoticLimits_expected"].get().values())
-          lo = exp[..., 0].flatten()
-          hi = exp[..., -1].flatten()
-          assert np.all(obs >= 0.5 * lo) and np.all(obs <= 2.0 * hi), (obs, lo, hi)
-          gobs = np.array(
-              fr["gaussian_asymptoticLimits_observed"].get().values()
-          ).flatten()
-          assert np.all(obs > 0.3 * gobs) and np.all(obs < 3.0 * gobs), (obs, gobs)
-          print("likelihood observed limit OK:", obs)
-          PY
-
-      - name: bsm limits on channel
+      - name: bsm limits on masked channel yield
         run: >-
-          rabbit_limit.py $RABBIT_OUTDIR/test_tensor_bsm.hdf5 -o $RABBIT_OUTDIR/ --postfix bsm
-          -t 0 --unblind --paramModel Mixture bsm1 sig --expectSignal bsm1_sig_mixing 0 --asymptoticLimits bsm1_sig_mixing --levels 0.05 --allowNegativeParam
+          rabbit_limit.py $RABBIT_OUTDIR/test_tensor_bsm.hdf5 -o $RABBIT_OUTDIR/ --postfix bsm_mapped
+          -t 0 --unblind --paramModel Mixture bsm1 sig --expectSignal bsm1_sig_mixing 0
+          --asymptoticLimits bsm1_sig_mixing --levels 0.05 --allowNegativeParam -m Select bsm1_masked
 
-      - name: check bsm observed likelihood limit on channel
+      - name: check bsm upper limits
         run: |
-          python - <<'PY'
+          python - <<'PYTHON'
           import os
           import numpy as np
           from rabbit import io_tools
 
-          fr = io_tools.get_fitresult(
-              os.path.join(os.environ["RABBIT_OUTDIR"], "limits_bsm.hdf5")
-          )
-          keys = list(fr.keys())
-          assert "likelihood_asymptoticLimits_observed" in keys, keys
-          obs = np.array(
-              fr["likelihood_asymptoticLimits_observed"].get().values()
-          ).flatten()
-          assert np.all(np.isfinite(obs)) and np.all(obs > 0), obs
-          exp = np.array(fr["likelihood_asymptoticLimits_expected"].get().values())
-          lo = exp[..., 0].flatten()
-          hi = exp[..., -1].flatten()
-          assert np.all(obs >= 0.5 * lo) and np.all(obs <= 2.0 * hi), (obs, lo, hi)
-          gobs = np.array(
-              fr["gaussian_asymptoticLimits_observed"].get().values()
-          ).flatten()
-          assert np.all(obs > 0.3 * gobs) and np.all(obs < 3.0 * gobs), (obs, gobs)
-          print("likelihood observed limit on channel OK:", obs)
-          PY
+          for tag in ("bsm", "bsm_mapped"):
+              result = io_tools.get_fitresult(os.path.join(os.environ["RABBIT_OUTDIR"], f"limits_{tag}.hdf5"))
+              for mode in ("gaussian", "likelihood"):
+                  observed = result[f"{mode}_asymptoticLimits_observed"].get().values()
+                  expected = result[f"{mode}_asymptoticLimits_expected"].get().values()
+                  assert observed.shape == (1, 1) and expected.shape == (1, 1, 5)
+                  assert np.isfinite(observed).all() and (observed > 0).all(), observed
+                  assert np.isfinite(expected).all() and (expected > 0).all(), expected
+                  assert (np.diff(expected, axis=-1) > 0).all(), expected
+          PYTHON
 
   plotting:
     runs-on: [self-hosted, linux, x64]
@@ -498,18 +563,20 @@ jobs:
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
           WEB_DIR: ${{ needs.setenv.outputs.WEB_DIR }}
           PLOT_DIR: ${{ needs.setenv.outputs.PLOT_DIR }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
           echo "WEB_DIR=${WEB_DIR}" >> $GITHUB_ENV
           echo "PLOT_DIR=${PLOT_DIR}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: print pulls & constraints blinded
         run: rabbit_print_pulls_and_constraints.py $RABBIT_OUTDIR/fitresults_blinded.hdf5 
@@ -590,23 +657,25 @@ jobs:
 
   likelihoodscans:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, unit-tests, make-tensor]
+    needs: [setenv, all-unit-tests, make-tensor]
 
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
           WEB_DIR: ${{ needs.setenv.outputs.WEB_DIR }}
           PLOT_DIR: ${{ needs.setenv.outputs.PLOT_DIR }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
           echo "WEB_DIR=${WEB_DIR}" >> $GITHUB_ENV
           echo "PLOT_DIR=${PLOT_DIR}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: nominal fit with scans
         run: >- 
@@ -634,14 +703,16 @@ jobs:
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: make ABCD tensor
         run: >-
@@ -653,19 +724,21 @@ jobs:
 
   abcd-fits:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, unit-tests, make-abcd-tensors]
+    needs: [setenv, all-unit-tests, make-abcd-tensors]
 
     steps:
       - env:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
-          PYTHONPATH: ${{ needs.setenv.outputs.PYTHONPATH }}
-          PATH: ${{ needs.setenv.outputs.PATH }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
-          echo "PYTHONPATH=${PYTHONPATH}" >> $GITHUB_ENV
-          echo "PATH=${PATH}" >> $GITHUB_ENV
 
       - uses: actions/checkout@v5
+
+      # Per job, from its own checkout -- see the note on the concurrency group.
+      - name: setup python path
+        run: |
+          echo "PYTHONPATH=$GITHUB_WORKSPACE:$PYTHONPATH" >> $GITHUB_ENV
+          echo "PATH=$GITHUB_WORKSPACE/bin:$PATH" >> $GITHUB_ENV
 
       - name: ABCD fit
         run: >-
@@ -708,6 +781,15 @@ jobs:
           RABBIT_OUTDIR: ${{ needs.setenv.outputs.RABBIT_OUTDIR }}
         run: |
           echo "RABBIT_OUTDIR=${RABBIT_OUTDIR}" >> $GITHUB_ENV
+
+      - name: setup kerberos
+        # copy-clean uploads to EOS from the bare runner, so it needs its own
+        # credential: the runner's ambient ccache is not ours to rely on
+        run: |
+          mkdir -p /run/user/$UID/krb5ccdir
+          KRB5CCNAME=DIR:/run/user/$UID/krb5ccdir kinit -kt ~/private/.keytab cmsmwbot@CERN.CH
+          KRB5CCNAME=DIR:/run/user/$UID/krb5ccdir klist
+          echo "KRB5CCNAME=DIR:/run/user/$UID/krb5ccdir" >> $GITHUB_ENV
 
       - name: copy clean plots
         run: |

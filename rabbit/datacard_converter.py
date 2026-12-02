@@ -1,3 +1,4 @@
+import fnmatch
 import os
 
 import hist
@@ -16,17 +17,27 @@ class DatacardConverter:
     Convert data from Combine datacards and ROOT files to hdf5 tensor format
     """
 
-    def __init__(self, datacard_file, symmetrize=None, use_root=False, mass="125.38"):
+    def __init__(
+        self,
+        datacard_file,
+        symmetrize=None,
+        use_root=False,
+        mass="125.38",
+        rate_param_kappa=1.01,
+    ):
         """
         Initialize the converter with a datacard file
 
         Args:
             datacard_file: Path to the datacard file
+            rate_param_kappa: kappa of the unconstrained lnN nuisance that replaces each rateParam,
+                so that the rate scales as kappa**theta
         """
         self.datacard_file = datacard_file
         self.parser = DatacardParser()
         self.mass = mass
         self.symmetrize = symmetrize
+        self.rate_param_kappa = rate_param_kappa
 
         # For counting experiments
         self.yield_axis = hist.axis.Integer(
@@ -244,11 +255,28 @@ class DatacardConverter:
                         process_name,
                         bin_name,
                     )
+
+                    # Combine requires the rate line to agree with the normalization
+                    # of the template, and uses -1 to mean 'take it from the template'
+                    rate = self.parser.rates.get((bin_name, process_name))
+                    if rate is not None and rate > 0:
+                        integral = h_proc.values().sum()
+                        if abs(integral - rate) > 0.01 * max(1.0, rate):
+                            raise ValueError(
+                                f"Mismatch in normalizations for bin {bin_name}, "
+                                f"process {process_name}: rate {rate}, "
+                                f"template integral {integral}"
+                            )
                 else:
-                    # For counting experiments
+                    # For counting experiments the yield of each process is its rate
+                    # from the datacard; only the data yield is the observation
+                    if process_name == "data_obs":
+                        rate = self.parser.observations.get(bin_name, 0)
+                    else:
+                        rate = self.parser.rates[(bin_name, process_name)]
                     h_proc = hist.Hist(
                         self.yield_axis,
-                        data=np.array([self.parser.observations.get(bin_name, 0)]),
+                        data=np.array([rate]),
                         storage=hist.storage.Double(),
                     )
 
@@ -263,12 +291,14 @@ class DatacardConverter:
                         signal=self.parser.process_indices.get(process_name, 0) <= 0,
                     )
 
-        # Add rate parameters as unconstrained lnN uncertainties with 1% variation.
-        #   To compare with combine use 'r = exp(100 * r)'
+        # Add rate parameters as unconstrained lnN uncertainties, rate = kappa**theta.
+        #   With the default kappa = 1.01, compare with combine using 'r = 1.01**theta' (~ exp(theta / 100)).
+        #   kappa = e gives r = exp(theta), which keeps theta O(1) for rates that move by O(10%) or more;
+        #   with 1.01 such rates need |theta| ~ 10-100 and fits with frozen parameters can overflow.
         for parts in self.parser.rate_params:
             name = parts[0]
-            channels = [parts[1]] if parts[1] != "*" else self.parser.bins
-            processes = [parts[2]] if parts[2] != "*" else self.parser.processes
+            channel_pattern = parts[1]
+            process_pattern = parts[2]
             # TODO: set initial value
             value = float(parts[3])
             # TODO: use parameter range
@@ -276,8 +306,34 @@ class DatacardConverter:
                 lo, hi = parts[4][1:-1].split(",")
                 prange = (float(lo), float(hi))
 
-            for c in channels:
-                writer.add_norm_systematic(name, processes, c, 1.01, constrained=False)
+            # Both fields are fnmatch patterns, as in Combine; bins in which the
+            # process does not exist are simply not affected
+            matched = False
+            for channel in self.parser.bins:
+                if not fnmatch.fnmatch(channel, channel_pattern):
+                    continue
+                processes = [
+                    process
+                    for process in self.parser.bin_process_map[channel]
+                    if fnmatch.fnmatch(process, process_pattern)
+                ]
+                if not processes:
+                    continue
+                matched = True
+                # one kappa per process: a scalar is booked on the first only
+                writer.add_norm_systematic(
+                    name,
+                    processes,
+                    channel,
+                    [self.rate_param_kappa] * len(processes),
+                    constrained=False,
+                )
+
+            if not matched:
+                raise ValueError(
+                    f"rateParam {name}: no bin matching '{channel_pattern}' has a "
+                    f"process matching '{process_pattern}'"
+                )
 
         def add_norm_syst(writer, name, process, channel, effect):
             # Parse the effect (could be asymmetric like 0.9/1.1)

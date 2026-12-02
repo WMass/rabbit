@@ -38,11 +38,19 @@ class SmoothABCD(ParamModel):
     Parameters are pure model nuisances (npoi=0, npou=3·n_outer·(order+1)).
 
     CLI syntax:
-        --paramModel SmoothABCD <axis> [order:N] [yieldCorrection:0|1] <process> \\
+        --paramModel SmoothABCD <axis> [order:N | params:<src>] [yieldCorrection:0|1] <process> \\
                      <ch_A> [ax:val ...] <ch_B> [ax:val ...] \\
                      <ch_C> [ax:val ...] <ch_D> [ax:val ...]
     where ``yieldCorrection:0`` is the default; pass ``yieldCorrection:1`` to
     enable the yield-level form.
+
+    To load starting coefficients and their stored polynomial order, use
+    ``params:<path>`` instead of ``order:N``. For example, with a background
+    process named ``Fake`` and four channels named ``A`` through ``D``::
+
+        --paramModel SmoothABCD pt params:params.hdf5 Fake A B C D
+
+    Use ``params:aux:<name>`` to read a bundle from the fit input instead.
 
     Python constructor:
         SmoothABCD(indata, "pt", "nonprompt",
@@ -64,6 +72,7 @@ class SmoothABCD(ParamModel):
         channel_D,
         order=1,
         yield_correction=False,
+        initial_params=None,
         **kwargs,
     ):
         """
@@ -77,6 +86,11 @@ class SmoothABCD(ParamModel):
                 to enforce the ABCD relation on yields for arbitrary MC
                 templates. Default False.
         """
+        if order < 0:
+            raise ValueError(
+                f"SmoothABCD polynomial order must be nonnegative, got {order}"
+            )
+
         self.indata = indata
         self.order = order
         self.yield_correction = yield_correction
@@ -96,7 +110,8 @@ class SmoothABCD(ParamModel):
         #   each entry is an array of n_smooth global flat indices
         outer_global_indices = {}
         outer_axes_by_region = {}
-        smooth_size = None
+        smooth_ax_A = None
+        outer_axes_A = None
 
         for region, ch_dict in zip(
             "ABCD", [channel_A, channel_B, channel_C, channel_D]
@@ -115,16 +130,39 @@ class SmoothABCD(ParamModel):
                     f"Free axes: {[a.name for a in remaining]}"
                 )
 
-            n_smooth = smooth_ax.size
-            if smooth_size is None:
-                smooth_size = n_smooth
-            elif smooth_size != n_smooth:
-                raise ValueError(
-                    f"Smoothing axis '{smoothing_axis}' has inconsistent size: "
-                    f"expected {smooth_size}, got {n_smooth} in region {region}"
-                )
-
             outer_axes = [a for a in remaining if a.name != smoothing_axis]
+            outer_by_name = {a.name: a for a in outer_axes}
+            if len(outer_by_name) != len(outer_axes):
+                raise ValueError(f"Region {region} has duplicate outer axis names")
+
+            if region == "A":
+                smooth_ax_A = smooth_ax
+                outer_axes_A = outer_axes
+            else:
+                if not (
+                    np.array_equal(smooth_ax.edges, smooth_ax_A.edges)
+                    and np.array_equal(smooth_ax.centers, smooth_ax_A.centers)
+                ):
+                    raise ValueError(
+                        f"Smoothing axis {smoothing_axis!r} in region {region} "
+                        "has different bin edges or centers from region A"
+                    )
+
+                expected_names = [a.name for a in outer_axes_A]
+                if set(outer_by_name) != set(expected_names):
+                    raise ValueError(
+                        f"Region {region} has outer axes {list(outer_by_name)}; "
+                        f"region A has {expected_names}"
+                    )
+                outer_axes = [outer_by_name[name] for name in expected_names]
+                for reference, axis in zip(outer_axes_A, outer_axes):
+                    if axis.size != reference.size or any(
+                        axis.bin(i) != reference.bin(i) for i in range(reference.size)
+                    ):
+                        raise ValueError(
+                            f"Outer axis {axis.name!r} in region {region} "
+                            "has different binning from region A"
+                        )
             outer_axes_by_region[region] = outer_axes
 
             # For each outer-bin combination, gather the n_smooth global indices
@@ -140,7 +178,7 @@ class SmoothABCD(ParamModel):
 
             outer_global_indices[region] = region_outer_indices
 
-        n_smooth = smooth_size
+        n_smooth = smooth_ax_A.size
         n_outer = len(outer_global_indices["A"])
         self.n_outer = n_outer
         self.n_smooth = n_smooth
@@ -155,9 +193,6 @@ class SmoothABCD(ParamModel):
         # Chebyshev basis matrix from bin centres of the smooth axis.
         # x̃ ∈ [-1, 1] with the axis edges mapped to the interval endpoints,
         # matching the WRemnants spectrum regressor's transform_chebyshev.
-        ch_name_A, axis_sel_A = next(iter(channel_A.items()))
-        axes_A = indata.channel_info[ch_name_A]["axes"]
-        smooth_ax_A = next(a for a in axes_A if a.name == smoothing_axis)
         x_centers = np.array(smooth_ax_A.centers)
         edges = np.array(smooth_ax_A.edges)
         x_min, x_max = float(edges[0]), float(edges[-1])
@@ -240,14 +275,24 @@ class SmoothABCD(ParamModel):
         self.is_linear = False
         self.allowNegativeParam = False
         # Default: all coefficients 0 → exp(0) = 1 (MC template as starting point)
-        self.xparamdefault = tf.zeros([self.nparams], dtype=indata.dtype)
+        if initial_params is None:
+            self.xparamdefault = tf.zeros([self.nparams], dtype=indata.dtype)
+        else:
+            initial_params = np.asarray(initial_params)
+            expected_shape = (self.nparams,)
+            if initial_params.shape != expected_shape:
+                raise ValueError(
+                    f"Initial SmoothABCD params have shape {initial_params.shape}; "
+                    f"expected {expected_shape}."
+                )
+            self.xparamdefault = tf.constant(initial_params, dtype=indata.dtype)
 
     @classmethod
     def parse_args(cls, indata, *args, **kwargs):
         """Parse CLI arguments for SmoothABCD.
 
         Syntax:
-            --paramModel SmoothABCD <axis> [order:N] [yieldCorrection:0|1] <process> \\
+            --paramModel SmoothABCD <axis> [order:N | params:<src>] [yieldCorrection:0|1] <process> \\
                          <ch_A> [ax:val ...] <ch_B> [ax:val ...] \\
                          <ch_C> [ax:val ...] <ch_D> [ax:val ...]
         ``yieldCorrection`` defaults to 0 (no MC factor); pass
@@ -255,15 +300,26 @@ class SmoothABCD(ParamModel):
         """
         if len(args) < 6:
             raise ValueError(
-                "SmoothABCD expects: axis [order:N] [yieldCorrection:0|1] process "
+                "SmoothABCD expects: axis [order:N | params:<src>] [yieldCorrection:0|1] process "
                 "ch_A [ax:val ...] ch_B [ax:val ...] ch_C [ax:val ...] ch_D [ax:val ...]"
             )
         tokens = list(args)
         smoothing_axis = tokens.pop(0)
 
         order = 1
-        if tokens and tokens[0].startswith("order:"):
+        initial_params = None
+        if tokens and tokens[0].startswith("params:"):
+            from .smooth_extended_abcd_model import resolve_params_token
+
+            initial_params, params_order = resolve_params_token(tokens.pop(0), indata)
+            if params_order is not None:
+                order = params_order
+        elif tokens and tokens[0].startswith("order:"):
             order = int(tokens.pop(0).split(":", 1)[1])
+        if tokens and tokens[0].startswith(("order:", "params:")):
+            raise ValueError(
+                "SmoothABCD: specify either order:N or params:<src>, not both"
+            )
 
         yield_correction = False
         if tokens and tokens[0].startswith("yieldCorrection:"):
@@ -304,6 +360,7 @@ class SmoothABCD(ParamModel):
             channel_D,
             order=order,
             yield_correction=yield_correction,
+            initial_params=initial_params,
             **kwargs,
         )
 

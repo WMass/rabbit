@@ -3,6 +3,32 @@ import itertools
 
 import numpy as np
 import tensorflow as tf
+from wums import logging
+
+from rabbit import tfhelpers as tfh
+
+logger = logging.child_logger(__name__)
+
+
+def compute_batched(model, params, full=False):
+    """model.compute_batched(params, full), or compute() vectorized over the
+    columns of params [nparams, B] for a model that only defines compute()
+    (duck-typed models need not subclass ParamModel)."""
+    batched = getattr(model, "compute_batched", None)
+    if batched is not None:
+        return batched(params, full)
+    return tfh.map_batch(lambda param: model.compute(param, full), (params,))
+
+
+def axes_in_channel_order(names, channel_axes):
+    """The channel axes named in `names`, in the channel's storage order.
+
+    A model enumerates its parameter names over these axes and reshapes the
+    same parameter slice onto the channel's axes, so both have to use one
+    order; the order the axes are listed on the command line is not it.
+    """
+    wanted = set(names)
+    return [a for a in channel_axes if a.name in wanted]
 
 
 class ParamModel:
@@ -17,6 +43,54 @@ class ParamModel:
         # self.xparamdefault = # default values for all parameters (length nparams)
         # self.is_linear = # define if the model is linear in the parameters
         # self.allowNegativeParam = # define if the POI parameters can be negative or not
+        #
+        # # optional: Gaussian priors on the model's parameters.
+        # # If declared, the Fitter applies them automatically; the model
+        # # itself decides whether (and for which parameters) to declare
+        # # priors, e.g. via its own --paramModel spec tokens. Priors on
+        # # POIs require allowNegativeParam=True (with the squared storage
+        # # the penalty would apply to sqrt(poi), so the Fitter raises).
+        # self.prior_sigmas = # np.ndarray, shape (nparams,). Entries that are
+        #                     # finite and > 0 are Gaussian-constrained at that
+        #                     # width; NaN / non-finite / 0 entries leave the
+        #                     # corresponding parameter free. Convention is up
+        #                     # to the model (e.g. POIs free, POUs constrained).
+        # self.prior_means  = # np.ndarray, shape (nparams,). Optional; defaults
+        #                     # to self.xparamdefault when not provided.
+        #
+        # # optional: declare that this model's POIs are NOT results and must
+        # # never be blinded -- auxiliary parameters that absorb something
+        # # rather than quantities anyone is keeping from the analyst.
+        # # (Parameters that are not results are usually better declared as
+        # # POUs, which are never blinded, as SaturatedProjectModel does.)
+        # #
+        # # CompositeParamModel turns the declarations of its submodels into
+        # # `blind_exempt_params`, the NAMES of the exempt parameters, because
+        # # the Fitter resolves blinding by name and names survive the POI-block
+        # # permutation that indices would not.
+        # self.blind_exempt = # bool, default False.
+        #
+        # # optional: the SCALE of the blinding draw, in the POI's own units.
+        # # The draw is an absolute shift, so unlike a multiplicative factor it
+        # # is NOT scale free: how well it hides depends on the parameter's
+        # # units. A POI whose uncertainty is O(1) in its fit units is
+        # # offset by well under a sigma and is effectively unblinded.
+        # #
+        # # The model is the only thing that knows its own units, so it
+        # # declares them here: the offset drawn is
+        # #     blind_additive_scale * N(0, 5)
+        # # and the default of 1.0 reproduces the historical draw exactly.
+        # # A POI measured to sigma ~ 1e-3 (alpha_s) is already hidden by
+        # # thousands of sigma at the default; a POI in units where sigma is
+        # # O(1) or larger should set this to a few times its expected
+        # # uncertainty. The Fitter additionally WARNS at startup whenever it
+        # # can see a prefit sigma and the drawn offset is small against it.
+        # #
+        # # A scalar applies to all of the model's POIs. A per-POI array is
+        # # also accepted, and is what CompositeParamModel produces: the scale
+        # # is in each parameter's OWN units, so submodel declarations compose
+        # # as a vector rather than reducing to one value.
+        # self.blind_additive_scale = # float or array (npoi,), default 1.0.
 
     @property
     def nparams(self):
@@ -34,6 +108,15 @@ class ParamModel:
         :param param: 1D tensor of explicit parameters in the fit (length nparams)
         :return 2D tensor to be multiplied with [proc,bin] tensor
         """
+
+    def compute_batched(self, params, full=False):
+        """
+        compute() at the B columns of params [nparams, B]: the rates with the
+        batch axis last, [nbins or 1, nproc, B]. For B == 1 this is one call of
+        compute(); otherwise compute() is vectorized over the columns. Models
+        can override it with a natively batched form.
+        """
+        return tfh.map_batch(lambda param: self.compute(param, full), (params,))
 
     def set_param_default(self, expectSignal, allowNegativeParam=False):
         """
@@ -71,13 +154,33 @@ class ParamModel:
 
 class CompositeParamModel(ParamModel):
     """
-    multiply different param models together
+    Multiply different param models together.
+
+    The fitter-facing parameter layout MUST be [all POIs | all POUs] — every
+    npoi-sliced consumer assumes it (get_poi squaring & blinding, impacts,
+    output reporting). Submodels are therefore concatenated per-block:
+
+        params = [poi(m1), poi(m2), ..., pou(m1), pou(m2), ...]
+
+    and compute() reassembles each submodel's native [poi | pou] vector from
+    the two blocks. (A naive per-model concatenation would place an earlier
+    model's POUs inside the composite's POI slice whenever a POU-carrying
+    model precedes a POI-carrying one — the fitter would then silently
+    square and blind those POUs.)
+
+    ``allowNegativeParam`` governs the fitter's single squaring transform of
+    the composite POI block, so it is derived from the POI-carrying
+    submodels (which must agree); POU-only submodels don't vote. Passing it
+    explicitly raises if it conflicts with the submodels.
+
+    Submodel ``prior_sigmas`` / ``prior_means`` declarations and
+    ``param_impact_groups`` are propagated through the same permutation.
     """
 
     def __init__(
         self,
         param_models,
-        allowNegativeParam=False,
+        allowNegativeParam=None,
     ):
 
         self.param_models = param_models
@@ -85,20 +188,160 @@ class CompositeParamModel(ParamModel):
         self.npoi = sum([m.npoi for m in param_models])
         self.npou = sum([m.npou for m in param_models])
 
-        self.params = np.concatenate([m.params for m in param_models])
+        self.params = np.concatenate(
+            [np.asarray(m.params[: m.npoi]) for m in param_models]
+            + [np.asarray(m.params[m.npoi :]) for m in param_models]
+        )
 
-        self.allowNegativeParam = allowNegativeParam
+        self.xparamdefault = tf.concat(
+            [m.xparamdefault[: m.npoi] for m in param_models]
+            + [m.xparamdefault[m.npoi :] for m in param_models],
+            axis=0,
+        )
 
-        self.is_linear = self.nparams == 0 or self.allowNegativeParam
+        poi_flags = {bool(m.allowNegativeParam) for m in param_models if m.npoi > 0}
+        if len(poi_flags) > 1:
+            names = {
+                bool(m.allowNegativeParam): type(m).__name__
+                for m in param_models
+                if m.npoi > 0
+            }
+            raise ValueError(
+                "CompositeParamModel: submodels with POIs disagree on "
+                "allowNegativeParam; the fitter applies a single squaring "
+                "transform to the composite POI block, so a mix cannot be "
+                f"represented (True: {names.get(True)}, False: "
+                f"{names.get(False)}). A submodel that needs positivity "
+                "inside a permissive composite must declare "
+                "allowNegativeParam=True and enforce it in its own compute(), "
+                "as AxisNormModel does, or declare its parameters as POUs, "
+                "as SaturatedProjectModel does."
+            )
+        derived = next(iter(poi_flags)) if poi_flags else None
+        if allowNegativeParam is None:
+            self.allowNegativeParam = derived if derived is not None else False
+        else:
+            if derived is not None and bool(allowNegativeParam) != derived:
+                raise ValueError(
+                    f"CompositeParamModel: explicit allowNegativeParam="
+                    f"{allowNegativeParam} conflicts with the POI-carrying "
+                    f"submodels (allowNegativeParam={derived})."
+                )
+            self.allowNegativeParam = bool(allowNegativeParam)
 
-        self.xparamdefault = tf.concat([m.xparamdefault for m in param_models], axis=0)
+        # The product of >1 parameter-dependent factors is nonlinear, and the
+        # squaring transform (allowNegativeParam=False) makes even a single
+        # linear factor quadratic in the stored parameters.
+        n_active = sum(1 for m in param_models if m.nparams > 0)
+        self.is_linear = self.nparams == 0 or (
+            self.allowNegativeParam
+            and n_active <= 1
+            and all(m.is_linear for m in param_models if m.nparams > 0)
+        )
+
+        # Gaussian priors: propagate submodel declarations (NaN = no prior),
+        # permuted like params. Means default to each submodel's own
+        # xparamdefault, matching the Fitter's fallback.
+        if any(getattr(m, "prior_sigmas", None) is not None for m in param_models):
+            sigmas = []
+            means = []
+            for m in param_models:
+                s = getattr(m, "prior_sigmas", None)
+                s = (
+                    np.asarray(s, dtype=np.float64)
+                    if s is not None
+                    else np.full(m.nparams, np.nan)
+                )
+                mu = getattr(m, "prior_means", None)
+                mu = (
+                    np.asarray(mu, dtype=np.float64)
+                    if mu is not None
+                    else np.asarray(m.xparamdefault).astype(np.float64)
+                )
+                sigmas.append(s)
+                means.append(mu)
+            self.prior_sigmas = np.concatenate(
+                [s[: m.npoi] for s, m in zip(sigmas, param_models)]
+                + [s[m.npoi :] for s, m in zip(sigmas, param_models)]
+            )
+            self.prior_means = np.concatenate(
+                [v[: m.npoi] for v, m in zip(means, param_models)]
+                + [v[m.npoi :] for v, m in zip(means, param_models)]
+            )
+
+        # Parameters no submodel wants blinded. Names rather than indices: the
+        # Fitter resolves blinding by name, and names survive the POI-block
+        # permutation that indices would not.
+        exempt = [
+            m.params[: m.npoi]
+            for m in param_models
+            if m.npoi > 0 and getattr(m, "blind_exempt", False)
+        ]
+        if exempt:
+            self.blind_exempt_params = np.concatenate(exempt)
+
+        # The blinding SCALE is in each parameter's own fit units, so it is
+        # carried as a per-POI VECTOR rather than reduced to one composite
+        # value. Each submodel contributes its own declaration over its own POI
+        # slice, which is the same treatment prior_sigmas gets above, and a
+        # composite of composites works because the vector is itself a legal
+        # declaration.
+        #
+        # Dropping this is NOT a benign default: the Fitter reads the scale off
+        # its effective model, so a submodel declaring scale=7 would blind at
+        # scale=1 the moment it is composited -- silently, and in the
+        # under-blinding direction. The weak-blinding check would catch it after
+        # the fit, since it measures against the postfit sigma, but only after a
+        # run has already been spent -- propagating the declaration is what
+        # keeps the offset right the first time.
+        # Guarded on npoi: with every submodel POI-less the comprehension below
+        # is empty and np.concatenate raises. That composition is supported and
+        # reached from the CLI -- load_models builds a composite straight from
+        # --paramModel, and the whole ABCD family is POI-less -- and it has no
+        # POI block to scale in the first place. The Fitter falls back to 1.0
+        # through getattr when the attribute is absent.
+        if self.npoi:
+            self.blind_additive_scale = np.concatenate(
+                [
+                    np.broadcast_to(
+                        np.asarray(
+                            getattr(m, "blind_additive_scale", 1.0), dtype=np.float64
+                        ),
+                        (m.npoi,),
+                    )
+                    for m in param_models
+                    if m.npoi > 0
+                ]
+            )
+
+        # impact groups are name-based, so a plain merge survives the
+        # permutation
+        groups = {}
+        for m in param_models:
+            for k, v in getattr(m, "param_impact_groups", {}).items():
+                groups.setdefault(k, []).extend(v)
+        if groups:
+            self.param_impact_groups = groups
 
     def compute(self, param, full=False):
-        start = 0
+        poi_offset = 0
+        pou_offset = self.npoi
         results = []
         for m in self.param_models:
-            results.append(m.compute(param[start : start + m.nparams], full))
-            start += m.nparams
+            parts = []
+            if m.npoi > 0:
+                parts.append(param[poi_offset : poi_offset + m.npoi])
+            if m.npou > 0:
+                parts.append(param[pou_offset : pou_offset + m.npou])
+            if len(parts) > 1:
+                mparam = tf.concat(parts, axis=0)
+            elif parts:
+                mparam = parts[0]
+            else:
+                mparam = param[0:0]
+            results.append(m.compute(mparam, full))
+            poi_offset += m.npoi
+            pou_offset += m.npou
 
         rnorm = functools.reduce(lambda a, b: a * b, results)
         return rnorm
@@ -155,6 +398,65 @@ class Mu(ParamModel):
 
         rnorm = tf.reshape(rnorm, [1, -1])
         return rnorm
+
+
+## CUSTOM FOR MULTIPLE SIGNAL PROCESSES SHARING 1 SIGNAL STRENGTH (ex. VBS WV)
+class SharedMu(ParamModel):
+    """
+    one unconstrained parameter 'r' multiplying ALL signal processes
+    (or only the processes given as a comma-separated argument), and ones otherwise
+
+        --paramModel SharedMu                 # every signal process shares r
+        --paramModel SharedMu procA,procB     # only these processes
+    """
+
+    @classmethod
+    def parse_args(cls, indata, *args, **kwargs):
+        if len(args) > 1:
+            raise ValueError(
+                f"SharedMu takes at most 1 argument (comma-separated processes), got {args}"
+            )
+        procs = args[0].split(",") if args else None
+        return cls(indata, procs, **kwargs)
+
+    def __init__(
+        self, indata, procs=None, expectSignal=None, allowNegativeParam=False, **kwargs
+    ):
+        self.indata = indata
+
+        if procs is None:
+            targets = np.asarray(self.indata.signals)
+        else:
+            targets = np.array(procs).astype("S")
+            missing = [p for p in targets if p not in self.indata.procs]
+            if missing:
+                raise ValueError(
+                    f"{missing} not found in processes {self.indata.procs}"
+                )
+        if len(targets) == 0:
+            raise ValueError("SharedMu: no processes to scale")
+
+        # 1 for the tied processes, 0 otherwise -- independent of process ordering
+        self.mask = tf.constant(
+            np.isin(self.indata.procs, targets).astype(np.float64),
+            dtype=self.indata.dtype,
+        )
+
+        self.npoi = 1
+        self.npou = 0
+        self.params = np.array(
+            [b"r"]
+        )  # bytes: set_param_default compares signal.encode()
+
+        self.allowNegativeParam = allowNegativeParam
+        self.is_linear = self.nparams == 0 or self.allowNegativeParam
+
+        self.set_param_default(expectSignal, allowNegativeParam)
+
+    def compute(self, param, full=False):
+        # r on the tied processes, 1 everywhere else
+        rnorm = 1.0 + (param[0] - 1.0) * self.mask
+        return tf.reshape(rnorm, [1, -1])
 
 
 class Mixture(ParamModel):
@@ -257,44 +559,91 @@ class Mixture(ParamModel):
 
 class SaturatedProjectModel(ParamModel):
     """
-    For computing the saturated test statistic of a projection.
-    Add one free parameter for each projected bin
+    For computing the saturated test statistic of a mapping that is a selection and a
+    summation of input bins, e.g. a 'Select' or a 'Project' mapping.
+    Add one free parameter for each bin of the mapping output, applied to all bins of the
+    input data contributing to it. Bins that do not enter the mapping are left at one.
+
+    The bin scales are auxiliary free parameters, not results, so they are
+    declared as POUs (``npoi = 0``). That keeps them out of everything the
+    Fitter does to the POI block: they are never blinded, and they never take
+    part in its squaring transform, so ``CompositeParamModel`` does not ask
+    them to agree with the analysis model on ``allowNegativeParam``.
+
+    The scales multiply YIELDS, so a negative one sends the expected yield
+    negative and the Poisson log() to NaN. Positivity is therefore enforced
+    here rather than borrowed from the Fitter: the parameters are stored as
+    sqrt(scale) and squared in compute().
+
+    Parameters
+    ----------
+    channel_info : dict
+        Channel info of the mapping, used to name the parameters.
+    indices : dict
+        For each channel of the input data that enters the mapping, the flat index of the
+        output bin each of its bins contributes to, and -1 for bins that are not used,
+        as returned by 'Mapping.output_indices()'.
     """
 
     def __init__(
         self,
         indata,
         channel_info,
+        indices,
         expectSignal=None,
-        allowNegativeParam=False,
         **kwargs,
     ):
         self.indata = indata
         self.channel_info_mapping = channel_info
 
-        self.npoi = int(
-            np.sum(
-                [
-                    np.prod([a.size for a in v["axes"]]) if len(v["axes"]) else 1
-                    for v in channel_info.values()
-                ]
-            )
-        )
-        self.npou = 0
+        self.indices = {k: np.asarray(v) for k, v in indices.items()}
+        self.nbins_channel = {k: int(v.max()) + 1 for k, v in self.indices.items()}
+
+        for k, v in self.indices.items():
+            n_empty = self.nbins_channel[k] - len(np.unique(v[v >= 0]))
+            if n_empty:
+                logger.warning(
+                    f"{n_empty} bins of the mapping output in channel '{k}' have no "
+                    "contribution from the input data, their saturated parameters are "
+                    "unconstrained and the number of degrees of freedom is overestimated"
+                )
+
+        self.npoi = 0
+        self.npou = int(sum(self.nbins_channel.values()))
+
+        # bins of the input data that are not used by the mapping point to one extra
+        #   parameter that is kept at one
+        self.gather_indices = {
+            k: tf.constant(np.where(v >= 0, v, self.nbins_channel[k]))
+            for k, v in self.indices.items()
+        }
 
         names = []
-        for k, v in self.channel_info_mapping.items():
-            for idxs in itertools.product(*[range(a.size) for a in v["axes"]]):
-                label = "_".join(f"{a.name}{i}" for a, i in zip(v["axes"], idxs))
-                names.append(f"saturated_{k}_{label}".encode())
+        for k, nbins in self.nbins_channel.items():
+            axes = channel_info[k]["axes"]
+            if int(np.prod([a.size for a in axes])) == nbins:
+                labels = [
+                    "_".join(f"{a.name}{i}" for a, i in zip(axes, idxs))
+                    for idxs in itertools.product(*[range(a.size) for a in axes])
+                ]
+            else:
+                # e.g. channels with flow bins, where the axes sizes don't span the output
+                labels = [str(i) for i in range(nbins)]
+            names.extend([f"saturated_{k}_{label}".encode() for label in labels])
 
         self.params = np.array(names)
 
-        self.allowNegativeParam = allowNegativeParam
+        # no POIs, so there is nothing for the Fitter to transform
+        self.allowNegativeParam = True
 
-        self.is_linear = self.nparams == 0 or self.allowNegativeParam
+        # x -> x**2 in compute(), so the model is never linear in its stored
+        # parameters
+        self.is_linear = self.nparams == 0
 
-        self.set_param_default(expectSignal, allowNegativeParam)
+        # set_param_default only takes the sqrt of the POI block, so take it
+        # here for the POUs: compute() squares them back
+        self.set_param_default(expectSignal)
+        self.xparamdefault = tf.sqrt(self.xparamdefault)
 
     def compute(self, param, full=False):
         start = 0
@@ -302,23 +651,23 @@ class SaturatedProjectModel(ParamModel):
         for k, v in self.indata.channel_info.items():
             if v["masked"] and not full:
                 continue
-            shape_input = [a.size for a in v["axes"]]
 
-            irnorm = tf.ones(shape_input, dtype=self.indata.dtype)
-            if k in self.channel_info_mapping.keys():
-                mapping_axes = self.channel_info_mapping[k]["axes"]
-                shape_mapping = [a.size if a in mapping_axes else 1 for a in v["axes"]]
-                n_mapping_params = np.prod([a.size for a in mapping_axes])
-                iparam = param[start : start + n_mapping_params]
-                irnorm *= tf.reshape(iparam, shape_mapping)
-                start += n_mapping_params
+            if k in self.indices.keys():
+                nbins = self.nbins_channel[k]
+                iparam = tf.concat(
+                    [
+                        tf.square(param[start : start + nbins]),
+                        # the trailing entry is the scale of the input bins the
+                        # mapping does not use: a physical 1, never squared
+                        tf.ones([1], dtype=self.indata.dtype),
+                    ],
+                    axis=0,
+                )
+                irnorm = tf.gather(iparam, self.gather_indices[k])
+                start += nbins
+            else:
+                irnorm = tf.ones([v["stop"] - v["start"]], dtype=self.indata.dtype)
 
-            irnorm = tf.reshape(
-                irnorm,
-                [
-                    -1,
-                ],
-            )
             rnorms.append(irnorm)
 
         rnorm = tf.concat(rnorms, axis=0)
@@ -385,7 +734,7 @@ class AxisNormModel(ParamModel):
                     f"Available: {list(axis_by_name.keys())}"
                 )
         self.requested_axis_names = set(requested_names)
-        self.requested_axes = [axis_by_name[n] for n in requested_names]
+        self.requested_axes = axes_in_channel_order(requested_names, axes)
 
         if proc_spec == "all":
             target_encoded = list(indata.procs)
@@ -570,7 +919,7 @@ class AxisExpModel(ParamModel):
                     f"Axis '{name}' appears in both shape_axis and cell_axes."
                 )
         self.cell_axis_names = set(cell_names)
-        self.cell_axes = [axis_by_name[n] for n in cell_names]
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
         self.shape_axis = shape_axis
 
         # Slope axes: subset of cell axes; default = all cell axes (per-cell slopes)
@@ -585,7 +934,7 @@ class AxisExpModel(ParamModel):
                     f"Slope axes must be a subset of cell axes."
                 )
         self.slope_axis_names = set(slope_names)
-        self.slope_axes = [axis_by_name[n] for n in slope_names]
+        self.slope_axes = axes_in_channel_order(slope_names, channel_axes)
         slope_shape = [a.size for a in self.slope_axes]
         self.n_slope_groups = int(np.prod(slope_shape))
 
@@ -681,6 +1030,282 @@ class AxisExpModel(ParamModel):
         return tf.concat(rnorms, axis=0)
 
 
+class AxisExpPolyModel(ParamModel):
+    """
+    Per-(process, cell) exponential-polynomial background param model, general
+    order.
+
+        rnorm = exp(lnAmpl_c + sum_{k=1..N} c_k,g_k * P_k(t))
+
+    with t the shape-axis bin centre mapped affinely onto [-1, 1] by the axis
+    edges, and P_k a polynomial of degree k orthonormalised on the bin centres
+    (modified Gram-Schmidt): zero mean over the bins, orthogonal to the lower
+    orders, unit rms.  N = 1 is an exponential slope, N = 2 adds curvature.
+
+    **Orthogonality to the constant.**  lnAmpl is a free constant per cell, so a
+    shape term with a nonzero mean over the bins shares a direction with it.  An
+    uncentred curvature term (u^2, with u centred on the axis) has 56% of its
+    variance along the constant, and made a B+ -> J/psi K+ data fit stall.
+    Legendre polynomials on the bin centres already remove nearly all of that
+    (<P_2, 1> ~ 1e-2); Gram-Schmidt on the grid removes it exactly, for any
+    binning.  It does not decorrelate the fit beyond that: the Poisson Hessian
+    weights the bins by the expected yield, so for a steeply falling background
+    the orders stay correlated with lnAmpl and with each other.
+
+    **Relation to AxisExpModel.**  For N = 1 the functions are the same but the
+    parameters are not.  AxisExpModel uses x = (c - c_first) / (c_last - c_first)
+    on the bin centres c; here P_1 = (c - cbar) / s, with cbar and s the mean and
+    rms spread of the centres.  AxisExpModel's (lnAmpl, slope) are
+    (lnAmpl + c_1 (c_first - cbar) / s, c_1 (c_last - c_first) / s).
+
+    Grouping: lnAmpl over cell_axes, and each polynomial order over its own
+    subset of the cell axes.  Fewer groupings than the order means the remaining
+    orders reuse the last one.  A coarser grouping for shape than for amplitude
+    is the normal case: every cell needs its own rate, but a shape that is a
+    property of the background's kinematics is shared, and sharing it is what
+    keeps the parameter count from tracking the cell count.
+
+    All parameters are model nuisances (POUs), so they are not blinded, and
+    unconstrained reals -- exp() of anything real is positive, so there is no
+    boundary, no softplus, and no coefficient-positivity degeneracy.  All zeros
+    is a flat unit background.  Every order nests the one below it at zero;
+    going from order k - 1 to k adds one parameter per process and per group of
+    the order-k grouping, so the chi-square difference between adjacent orders
+    has that many degrees of freedom (one only for a single process and an
+    order-k coefficient shared by all cells).
+
+    Usage::
+
+        --paramModel AxisExpPolyModel <channel> <proc_spec> <shape_axis> \\
+            <cell_axes> <order> [<axes_for_order_1>[ <axes_for_order_2> ...]]
+    """
+
+    @classmethod
+    def parse_args(cls, indata, *args, **kwargs):
+        if len(args) < 5:
+            raise ValueError(
+                f"AxisExpPolyModel requires at least 5 positional arguments "
+                f"(channel, proc_spec, shape_axis, cell_axes, order) but got "
+                f"{len(args)}: {args}"
+            )
+        channel, proc_spec, shape_axis, cell_axes_csv, order = args[:5]
+        return cls(
+            indata,
+            channel,
+            proc_spec,
+            shape_axis,
+            cell_axes_csv,
+            int(order),
+            order_axes_csv=list(args[5:]) or None,
+            **kwargs,
+        )
+
+    def __init__(
+        self,
+        indata,
+        channel,
+        proc_spec,
+        shape_axis,
+        cell_axes_csv,
+        order,
+        order_axes_csv=None,
+        expectSignal=None,
+        allowNegativeParam=False,
+        **kwargs,
+    ):
+        self.indata = indata
+        if expectSignal is not None:
+            raise ValueError(
+                "AxisExpPolyModel does not support expectSignal; its parameters "
+                "start at zero, a flat unit background."
+            )
+        if order < 1:
+            raise ValueError(f"AxisExpPolyModel order must be >= 1, got {order}")
+        self.order = int(order)
+
+        if channel not in indata.channel_info:
+            raise ValueError(
+                f"Channel '{channel}' not found in tensor. "
+                f"Available: {list(indata.channel_info.keys())}"
+            )
+        self.channel = channel
+        channel_axes = indata.channel_info[channel]["axes"]
+        axis_by_name = {a.name: a for a in channel_axes}
+
+        if shape_axis not in axis_by_name:
+            raise ValueError(
+                f"Shape axis '{shape_axis}' not found in channel '{channel}'. "
+                f"Available: {list(axis_by_name.keys())}"
+            )
+
+        cell_names = [n.strip() for n in cell_axes_csv.split(",")]
+        for name in cell_names:
+            if name not in axis_by_name:
+                raise ValueError(
+                    f"Cell axis '{name}' not found in channel '{channel}'. "
+                    f"Available: {list(axis_by_name.keys())}"
+                )
+            if name == shape_axis:
+                raise ValueError(
+                    f"Axis '{name}' appears in both shape_axis and cell_axes."
+                )
+        self.cell_axis_names = set(cell_names)
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
+        self.shape_axis = shape_axis
+
+        if order_axes_csv is None:
+            order_axes_csv = [cell_axes_csv]
+        groupings = []
+        for k in range(self.order):
+            csv = order_axes_csv[min(k, len(order_axes_csv) - 1)]
+            names = [n.strip() for n in csv.split(",")]
+            bad = [n for n in names if n not in self.cell_axis_names]
+            if bad:
+                raise ValueError(
+                    f"Order-{k+1} axes {bad} are not in cell_axes "
+                    f"'{cell_axes_csv}'. They must be a subset of cell_axes."
+                )
+            groupings.append(names)
+        self.order_axis_names = [set(g) for g in groupings]
+        self.order_axes = [axes_in_channel_order(g, channel_axes) for g in groupings]
+        self.n_order_groups = [
+            int(np.prod([a.size for a in axes])) for axes in self.order_axes
+        ]
+
+        if proc_spec == "all":
+            target_encoded = list(indata.procs)
+        else:
+            target_encoded = []
+            for name in [p.strip() for p in proc_spec.split(",")]:
+                encoded = name.encode() if isinstance(name, str) else name
+                if encoded not in indata.procs:
+                    raise ValueError(
+                        f"Process '{name}' not found in tensor. "
+                        f"Available: {[p.decode() if isinstance(p, bytes) else p for p in indata.procs]}"
+                    )
+                target_encoded.append(encoded)
+        if len(set(target_encoded)) != len(target_encoded):
+            raise ValueError(f"Process listed more than once in '{proc_spec}'.")
+        self.proc_idxs = [
+            int(np.where(indata.procs == p)[0][0]) for p in target_encoded
+        ]
+
+        cell_shape = [a.size for a in self.cell_axes]
+        self.n_cell = int(np.prod(cell_shape))
+        self.stride = self.n_cell + sum(self.n_order_groups)
+        self.npou = len(self.proc_idxs) * self.stride
+
+        names = []
+        for proc_encoded in target_encoded:
+            proc_name = (
+                proc_encoded.decode()
+                if isinstance(proc_encoded, bytes)
+                else str(proc_encoded)
+            )
+            for idxs in itertools.product(*[range(s) for s in cell_shape]):
+                label = "_".join(f"{a.name}{i}" for a, i in zip(self.cell_axes, idxs))
+                names.append(f"lnAmpl_{proc_name}_{label}".encode())
+            for k in range(self.order):
+                axes = self.order_axes[k]
+                shp = [a.size for a in axes]
+                for idxs in itertools.product(*[range(s) for s in shp]):
+                    label = "_".join(f"{a.name}{i}" for a, i in zip(axes, idxs))
+                    names.append(f"poly{k+1}_{proc_name}_{label}".encode())
+        self.params = np.array(names)
+
+        centers = np.asarray(axis_by_name[shape_axis].centers, dtype=np.float64)
+        edges = np.asarray(axis_by_name[shape_axis].edges, dtype=np.float64)
+        lo, hi = float(edges[0]), float(edges[-1])
+        if not hi > lo:
+            raise ValueError(
+                f"Shape axis '{shape_axis}' has zero width: edges {lo} to {hi}."
+            )
+        t = 2.0 * (centers - lo) / (hi - lo) - 1.0
+
+        basis = []
+        for k in range(1, self.order + 1):
+            v = t.astype(np.float64) ** k
+            v = v - v.mean()
+            for u in basis:
+                v = v - (v @ u) / (u @ u) * u
+            nrm = float(np.sqrt(np.mean(v * v)))
+            if nrm < 1e-12:
+                raise ValueError(
+                    f"Order {k} is degenerate on this shape axis "
+                    f"({len(centers)} bins): the basis collapsed. Lower the order."
+                )
+            basis.append(v / nrm)
+        self.p_k = [tf.constant(v, dtype=indata.dtype) for v in basis]
+
+        self.basis_max_overlap = max(
+            [abs(float(v.mean())) for v in basis]
+            + [
+                abs(float(basis[i] @ basis[j]) / len(t))
+                for i in range(len(basis))
+                for j in range(i + 1, len(basis))
+            ]
+            or [0.0]
+        )
+
+        full_shape = [a.size for a in channel_axes]
+        self.full_shape = full_shape
+        self.cell_reshape = [
+            a.size if a.name in self.cell_axis_names else 1 for a in channel_axes
+        ]
+        self.order_reshape = [
+            [a.size if a.name in self.order_axis_names[k] else 1 for a in channel_axes]
+            for k in range(self.order)
+        ]
+        self.shape_reshape = [
+            a.size if a.name == shape_axis else 1 for a in channel_axes
+        ]
+
+        # Background-shape parameters are not results: declared as model
+        # nuisances (POUs) they are never blinded or squared. allowNegativeParam
+        # only governs POIs, and a POU-only model does not vote on it in a
+        # CompositeParamModel.
+        self.npoi = 0
+        self.allowNegativeParam = True
+        self.is_linear = False
+        self.xparamdefault = tf.zeros([self.npou], dtype=indata.dtype)
+
+    def compute(self, param, full=False):
+        p_reshaped = [
+            tf.reshape(self.p_k[k], self.shape_reshape) for k in range(self.order)
+        ]
+        rnorms = []
+        for key, v in self.indata.channel_info.items():
+            if v["masked"] and not full:
+                continue
+            nbins_channel = int(np.prod([a.size for a in v["axes"]]))
+            irnorm = tf.ones(
+                [nbins_channel, self.indata.nproc], dtype=self.indata.dtype
+            )
+            if key == self.channel:
+                for i, proc_idx in enumerate(self.proc_idxs):
+                    off = i * self.stride
+                    a = tf.reshape(param[off : off + self.n_cell], self.cell_reshape)
+                    expo = a
+                    pos = off + self.n_cell
+                    for k in range(self.order):
+                        n = self.n_order_groups[k]
+                        ck = tf.reshape(param[pos : pos + n], self.order_reshape[k])
+                        expo = expo + ck * p_reshaped[k]
+                        pos += n
+                    scaling = tf.reshape(
+                        tf.broadcast_to(tf.exp(expo), self.full_shape), [-1, 1]
+                    )
+                    # select the column rather than adding (scaling - 1) * one-hot,
+                    # which rounds a tiny scaling to 0 and puts inf * 0 = NaN
+                    # into the other processes when exp() overflows
+                    is_proc = tf.reshape(
+                        tf.range(self.indata.nproc) == proc_idx, [1, -1]
+                    )
+                    irnorm = tf.where(is_proc, scaling, irnorm)
+            rnorms.append(irnorm)
+        return tf.concat(rnorms, axis=0)
+
+
 class AxisBernsteinModel(ParamModel):
     """
     Per-(process, cell) first-order Bernstein background param model.
@@ -757,7 +1382,7 @@ class AxisBernsteinModel(ParamModel):
                     f"Axis '{name}' appears in both shape_axis and cell_axes."
                 )
         self.cell_axis_names = set(cell_names)
-        self.cell_axes = [axis_by_name[n] for n in cell_names]
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
         self.shape_axis = shape_axis
 
         if proc_spec == "all":

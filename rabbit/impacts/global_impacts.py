@@ -41,8 +41,16 @@ def _compute_global_impacts_beta0_jvp(
 ):
     """
     Computes global impacts from beta parameters via JVP in forward accumulator mode.
-    This is fast in case of more beta parameters than explicit parameters (x) and 'cov_dexpdx' has only a few columns.
-    It should always be more memory efficient.
+    Runs one forward pass per column of 'cov_dexpdx', all at once in tf.vectorized_map,
+    and never forms dbeta/dx. This wins when 'cov_dexpdx' has few columns (impacts on
+    parameters) or there are many more beta parameters than explicit parameters (x),
+    e.g. --binByBinStatMode full. With many columns and few beta parameters (impacts
+    on many observable bins in lite mode) the backward mode is as fast and uses less
+    memory.
+
+    The pass under the ForwardAccumulator calls 'compute_yields_with_beta_fn' with
+    forward_mode=True: a sparse tensor's CSR matmul cannot be differentiated in
+    forward mode (see Fitter._compute_yields_noBBB_batched).
     """
     with tf.GradientTape() as t2:
         t2.watch(ubeta)
@@ -70,7 +78,7 @@ def _compute_global_impacts_beta0_jvp(
         def _tangents(tangent_vector):
             with tf.autodiff.ForwardAccumulator(x, tangent_vector) as acc:
                 *_, beta = compute_yields_with_beta_fn(
-                    profile=True, compute_norm=False, full=False
+                    profile=True, compute_norm=False, full=False, forward_mode=True
                 )
             return acc.jvp(beta)
 
@@ -99,7 +107,10 @@ def _compute_global_impacts_beta0(
 ):
     """
     Computes global impacts from beta parameters in the traditional mode.
-    This is fast in case of less beta parameters than explicit parameters (x) or 'cov_dexpdx' has many columns.
+    Forms the full jacobian dbeta/dx, so its cost scales with the number of beta
+    parameters rather than with the columns of 'cov_dexpdx'. This wins when there are
+    few beta parameters and 'cov_dexpdx' has many columns (impacts on many observable
+    bins in lite mode), and is much slower and more memory hungry in full mode.
     """
     with tf.GradientTape(persistent=True) as t2:
         t2.watch([x, ubeta])
@@ -193,16 +204,73 @@ def _compute_global_impacts_x0(x, compute_lc_fn, cov_dexpdx):
     return sc @ cov_dexpdx
 
 
+def _data_stat_impacts(var_nobs):
+    """Data stat impacts from the remainder var_total - var_x0 - var_beta0.
+
+    The remainder is the data term's share of the curvature, which is not
+    positive semi-definite in general: where the postfit residuals are large
+    and the prediction is not linear in the parameters, the residual-weighted
+    curvature of the prediction can make it negative. Bin-by-bin stat
+    constraint centres beta0 far below 1 (which frequentist toys draw at low
+    kstat, down to 0) pull the fit enough for it in lite mode. The square root
+    of a negative remainder is reported as 0 rather than NaN; the groups then
+    add up to more than the total.
+    """
+    return tf.sqrt(tf.nn.relu(var_nobs))
+
+
+def _grouped_columns(impacts_x0_sq, group_idxs):
+    """Quadrature-sum impacts_x0_sq over each group's columns -> [n_rows,
+    n_groups]. group_idxs is a (ragged) list of full-x column-index lists, so
+    syst and ParamModel sources are handled identically and a group may mix
+    both."""
+    return tf.transpose(
+        tf.map_fn(
+            lambda idxs: _compute_global_impact_group(impacts_x0_sq, idxs),
+            tf.ragged.constant(group_idxs, dtype=tf.int64),
+            fn_output_signature=tf.TensorSpec(
+                shape=(impacts_x0_sq.shape[0],), dtype=impacts_x0_sq.dtype
+            ),
+        )
+    )
+
+
+def _prepend_append_groups(
+    impacts_grouped, impacts_x0_sq, systgroupidxs, nmodel_params, param_groupidxs
+):
+    """Prepend the syst groups and append the ParamModel impact groups to the
+    stat/bbb block, in the getGroupedImpactsAxes order
+    [syst groups | stat | bbb | param groups]. Groups are full-x column-index
+    lists into impacts_x0_sq -- syst groups shifted into the nuisance block by
+    nmodel_params, param groups indexing the leading param block -- so both are
+    combined the same way and a group could mix the two."""
+    if len(systgroupidxs):
+        syst_cols = [[nmodel_params + int(i) for i in g] for g in systgroupidxs]
+        impacts_grouped = tf.concat(
+            [_grouped_columns(impacts_x0_sq, syst_cols), impacts_grouped], axis=-1
+        )
+    if param_groupidxs is not None and len(param_groupidxs):
+        param_cols = [[int(i) for i in g] for g in param_groupidxs]
+        impacts_grouped = tf.concat(
+            [impacts_grouped, _grouped_columns(impacts_x0_sq, param_cols)], axis=-1
+        )
+    return impacts_grouped
+
+
 def _compute_grouped_impacts(
     bin_by_bin_stat,
     bin_by_bin_stat_mode,
     systgroupidxs,
-    impacts_theta0_sq,
+    nmodel_params,
+    param_groupidxs,
+    impacts_x0_sq,
     impacts_nobs,
     impacts_beta0_total,
     impacts_beta0_process,
 ):
-    """Assemble the grouped impacts tensor from all contributions."""
+    """Assemble the grouped impacts from the full per-source squared impacts
+    (likelihood path). impacts_x0_sq is [n_rows, npar] over the whole
+    parameter vector."""
     if bin_by_bin_stat:
         impacts_grouped = tf.stack([impacts_nobs, impacts_beta0_total], axis=-1)
         if bin_by_bin_stat_mode == "full":
@@ -212,18 +280,9 @@ def _compute_grouped_impacts(
     else:
         impacts_grouped = impacts_nobs[..., None]
 
-    if len(systgroupidxs):
-        impacts_grouped_syst = tf.map_fn(
-            lambda idxs: _compute_global_impact_group(impacts_theta0_sq, idxs),
-            tf.ragged.constant(systgroupidxs, dtype=tf.int64),
-            fn_output_signature=tf.TensorSpec(
-                shape=(impacts_theta0_sq.shape[0],), dtype=impacts_theta0_sq.dtype
-            ),
-        )
-        impacts_grouped_syst = tf.transpose(impacts_grouped_syst)
-        impacts_grouped = tf.concat([impacts_grouped_syst, impacts_grouped], axis=-1)
-
-    return impacts_grouped
+    return _prepend_append_groups(
+        impacts_grouped, impacts_x0_sq, systgroupidxs, nmodel_params, param_groupidxs
+    )
 
 
 def global_impacts_parms(
@@ -241,7 +300,17 @@ def global_impacts_parms(
     bin_by_bin_stat_mode,
     global_impacts_from_jvp,
     cov,
+    param_groupidxs=None,
+    mcstat_extra_var=None,
 ):
+    """Global impacts on the POIs and NOIs, decomposing `cov`.
+
+    mcstat_extra_var: see traditional_impacts.impacts_parms. For an MC-stat
+    de-biased fit `cov` is the curvature covariance and this is the variance the
+    reported covariance adds to it; appended as "mcStatDebias" and "mcStat"
+    (bin-by-bin stat and de-biasing terms in quadrature), so that the groups
+    add up to the reported uncertainty.
+    """
     idxs_poi = tf.range(nsignal_params, dtype=tf.int64)
     idxs_noi = tf.constant(nmodel_params + noiidxs, dtype=tf.int64)
     idxsout = tf.concat([idxs_poi, idxs_noi], axis=0)
@@ -267,12 +336,17 @@ def global_impacts_parms(
             pd2ldbeta2_pdexpdbeta=None,
         )
 
-    impacts_x0 = _compute_global_impacts_x0(x, compute_lc_fn, cov_dexpdx)
-    impacts_theta0 = tf.transpose(impacts_x0[nmodel_params:])
+    # impacts_x0 is the per-source impact over the WHOLE parameter vector
+    # (one column per parameter); unconstrained entries (cw = 0) are exactly
+    # zero. Per-1-sigma units come out automatically since
+    # sc = sqrt(d2lc/dx2) = sqrt(cw) = 1/sigma. Params and systs are treated
+    # identically -- no source subset is carried.
+    impacts_x0 = tf.transpose(_compute_global_impacts_x0(x, compute_lc_fn, cov_dexpdx))
 
-    impacts_theta0_sq = tf.square(impacts_theta0)
-    var_theta0 = tf.reduce_sum(impacts_theta0_sq, axis=-1)
-    var_nobs = var_total - var_theta0
+    impacts_x0_sq = tf.square(impacts_x0)
+    var_x0 = tf.reduce_sum(impacts_x0_sq, axis=-1)
+
+    var_nobs = var_total - var_x0
     if bin_by_bin_stat:
         var_nobs -= var_beta0
 
@@ -280,13 +354,29 @@ def global_impacts_parms(
         bin_by_bin_stat,
         bin_by_bin_stat_mode,
         systgroupidxs,
-        impacts_theta0_sq,
-        tf.sqrt(var_nobs),
+        nmodel_params,
+        param_groupidxs,
+        impacts_x0_sq,
+        _data_stat_impacts(var_nobs),
         impacts_beta0_total,
         impacts_beta0_process,
     )
 
-    return impacts_theta0, impacts_grouped
+    if mcstat_extra_var is not None:
+        var_debias = tf.nn.relu(tf.gather(mcstat_extra_var, idxsout))
+        var_mcstat = var_debias
+        if bin_by_bin_stat:
+            var_mcstat = var_mcstat + var_beta0
+        impacts_grouped = tf.concat(
+            [
+                impacts_grouped,
+                tf.sqrt(var_debias)[:, None],
+                tf.sqrt(var_mcstat)[:, None],
+            ],
+            axis=-1,
+        )
+
+    return impacts_x0, impacts_grouped
 
 
 def global_impacts_obs(
@@ -306,12 +396,19 @@ def global_impacts_obs(
     expvar_flat,
     expvar_shape,
     profile,
+    param_groupidxs=None,
     pdexpdbeta=None,
     pd2ldbeta2_pdexpdbeta=None,
     prefit_unconstrained_nuisance_uncertainty=0.0,
+    mcstat_extra_var=None,
 ):
     """
     Global impacts on observable bins, used inside _expected_with_variance.
+
+    mcstat_extra_var: for an MC-stat de-biased fit, where cov_dexpdx and
+    expvar_flat are built from the curvature covariance, the variance the
+    reported covariance adds per observable bin; appended as "mcStatDebias" and
+    "mcStat" (bin-by-bin stat and de-biasing in quadrature).
 
     Unlike global_impacts_parms, this variant uses the already-computed cov_dexpdx
     and expvar_flat from the observable Jacobian, and includes the mapping contribution
@@ -356,12 +453,13 @@ def global_impacts_obs(
             pd2ldbeta2_pdexpdbeta,
         )
 
-    impacts_x0 = _compute_global_impacts_x0(x, compute_lc_fn, cov_dexpdx)
-    impacts_theta0 = tf.transpose(impacts_x0[nmodel_params:])
+    # per-source impacts over the whole parameter vector (zero where cw = 0)
+    impacts_x0 = tf.transpose(_compute_global_impacts_x0(x, compute_lc_fn, cov_dexpdx))
 
-    impacts_theta0_sq = tf.square(impacts_theta0)
-    var_theta0 = tf.reduce_sum(impacts_theta0_sq, axis=-1)
-    var_nobs = expvar_flat - var_theta0
+    impacts_x0_sq = tf.square(impacts_x0)
+    var_x0 = tf.reduce_sum(impacts_x0_sq, axis=-1)
+
+    var_nobs = expvar_flat - var_x0
     if bin_by_bin_stat:
         var_nobs -= var_beta0
 
@@ -369,13 +467,27 @@ def global_impacts_obs(
         bin_by_bin_stat,
         bin_by_bin_stat_mode,
         systgroupidxs,
-        impacts_theta0_sq,
-        tf.sqrt(var_nobs),
+        nmodel_params,
+        param_groupidxs,
+        impacts_x0_sq,
+        _data_stat_impacts(var_nobs),
         impacts_beta0_total,
         impacts_beta0_process,
     )
 
-    impacts = tf.reshape(impacts_theta0, [*expvar_shape, impacts_theta0.shape[-1]])
+    if mcstat_extra_var is not None:
+        var_debias = tf.nn.relu(mcstat_extra_var)
+        var_mcstat = var_debias + (var_beta0 if bin_by_bin_stat else 0.0)
+        impacts_grouped = tf.concat(
+            [
+                impacts_grouped,
+                tf.sqrt(var_debias)[:, None],
+                tf.sqrt(var_mcstat)[:, None],
+            ],
+            axis=-1,
+        )
+
+    impacts = tf.reshape(impacts_x0, [*expvar_shape, impacts_x0.shape[-1]])
     impacts_grouped = tf.reshape(
         impacts_grouped, [*expvar_shape, impacts_grouped.shape[-1]]
     )
@@ -384,18 +496,27 @@ def global_impacts_obs(
 
 
 def _gaussian_global_impacts(
-    dxdtheta0,
+    dxdx0,
     dxdnobs,
     dxdbeta0,
-    vartheta0,
+    varx0,
     varnobs,
     varbeta0,
     bin_by_bin_stat,
     bin_by_bin_stat_mode,
     beta_shape,
     systgroupidxs,
+    nmodel_params,
+    param_groupidxs=None,
     data_cov_inv=None,
 ):
+    # Per-source impact over the whole parameter vector: a unit-sigma shift of
+    # source j moves the poi/noi by dxdx0[:, j] * sqrt(var_x0[j]). Unit-
+    # constrained nuisances have var = 1, priored params their prior sigma,
+    # unconstrained entries var = 0 (zero column). No param/syst split.
+    impacts = dxdx0 * tf.sqrt(varx0)
+    impacts_x0_sq = tf.square(impacts)
+
     if data_cov_inv is not None:
         data_cov = tf.linalg.inv(data_cov_inv)
         # equivalent to tf.linalg.diag_part(dxdnobs @ data_cov @ tf.transpose(dxdnobs)) but avoiding computing full matrix
@@ -423,29 +544,20 @@ def _gaussian_global_impacts(
                 [impacts_grouped, impacts_beta0_process], axis=-1
             )
     else:
-        impacts_grouped = impacts_data_stat
+        impacts_grouped = impacts_data_stat[..., None]
 
-    if len(systgroupidxs):
-        dxdtheta0_squared = tf.square(dxdtheta0) * vartheta0
+    impacts_grouped = _prepend_append_groups(
+        impacts_grouped, impacts_x0_sq, systgroupidxs, nmodel_params, param_groupidxs
+    )
 
-        impacts_grouped_syst = tf.map_fn(
-            lambda idxs: _compute_global_impact_group(dxdtheta0_squared, idxs),
-            tf.ragged.constant(systgroupidxs, dtype=tf.int64),
-            fn_output_signature=tf.TensorSpec(
-                shape=(dxdtheta0_squared.shape[0],), dtype=tf.float64
-            ),
-        )
-        impacts_grouped_syst = tf.transpose(impacts_grouped_syst)
-        impacts_grouped = tf.concat([impacts_grouped_syst, impacts_grouped], axis=1)
-
-    return dxdtheta0, impacts_grouped
+    return impacts, impacts_grouped
 
 
 def gaussian_global_impacts_parms(
-    dxdtheta0,
+    dxdx0,
     dxdnobs,
     dxdbeta0,
-    vartheta0,
+    varx0,
     varnobs,
     varbeta0,
     nsignal_params,
@@ -455,53 +567,59 @@ def gaussian_global_impacts_parms(
     bin_by_bin_stat_mode,
     beta_shape,
     systgroupidxs,
+    param_groupidxs=None,
     data_cov_inv=None,
 ):
-    # compute impacts for pois and nois
-    dxdtheta0 = _gather_poi_noi_vector(
-        dxdtheta0, noiidxs, nsignal_params, nmodel_params
-    )
+    # dxdx0 is the full per-source derivative collection; gather the poi/noi
+    # rows whose impacts are reported (columns / sources are untouched).
+    dxdx0 = _gather_poi_noi_vector(dxdx0, noiidxs, nsignal_params, nmodel_params)
     dxdnobs = _gather_poi_noi_vector(dxdnobs, noiidxs, nsignal_params, nmodel_params)
     dxdbeta0 = _gather_poi_noi_vector(dxdbeta0, noiidxs, nsignal_params, nmodel_params)
 
     return _gaussian_global_impacts(
-        dxdtheta0,
+        dxdx0,
         dxdnobs,
         dxdbeta0,
-        vartheta0,
+        varx0,
         varnobs,
         varbeta0,
         bin_by_bin_stat,
         bin_by_bin_stat_mode,
         beta_shape,
         systgroupidxs,
+        nmodel_params,
+        param_groupidxs,
         data_cov_inv,
     )
 
 
 def gaussian_global_impacts_obs(
-    dndtheta0,
+    dndx0,
     dndnobs,
     dndbeta0,
-    vartheta0,
+    varx0,
     varnobs,
     varbeta0,
     bin_by_bin_stat,
     bin_by_bin_stat_mode,
     beta_shape,
     systgroupidxs,
+    nmodel_params,
+    param_groupidxs=None,
     data_cov_inv=None,
 ):
     return _gaussian_global_impacts(
-        dndtheta0,
+        dndx0,
         dndnobs,
         dndbeta0,
-        vartheta0,
+        varx0,
         varnobs,
         varbeta0,
         bin_by_bin_stat,
         bin_by_bin_stat_mode,
         beta_shape,
         systgroupidxs,
+        nmodel_params,
+        param_groupidxs,
         data_cov_inv,
     )

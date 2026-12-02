@@ -6,7 +6,7 @@ import h5py
 import numpy as np
 from wums.sparse_hist import SparseHist  # noqa: F401  re-exported for convenience
 
-from rabbit import common, h5pyutils_write
+from rabbit import auxiliary, common, h5pyutils_write
 
 from wums import ioutils, logging  # isort: skip
 
@@ -20,6 +20,9 @@ class TensorWriter:
         systematic_type="log_normal",
         allow_negative_expectation=False,
         add_bin_by_bin_stat_to_data_cov=False,
+        clip_syst_variations=False,
+        zero_syst_low_neff=0.0,
+        zero_syst_low_neff_procs=None,
     ):
         self.allow_negative_expectation = allow_negative_expectation
 
@@ -52,6 +55,27 @@ class TensorWriter:
         self.dict_pseudodata = {}  # [channel][pseudodata]
         self.dict_norm = {}  # [channel][process]
         self.dict_sumw2 = {}  # [channel][process]
+        # MC-stat cross-fit fold templates (two-half / k-fold de-biasing).
+        # dict_norm_folds[channel][process] = ndarray [k, nbinschan] (dense);
+        # fold_k[channel][process] = k (number of folds for that process).
+        # Populated only when add_process is called with fold_axis != None.
+        self.dict_norm_folds = {}  # [channel][process] -> [k, nbinschan]
+        # per-fold MC-stat variances (sum of w^2 per fold), same layout
+        self.dict_sumw2_folds = {}
+        self.fold_k = {}  # [channel][process] -> k
+        # Split-logk fold templates (only for systematics added with fold_axis):
+        # dict_logkavg_folds[channel][process][syst] = [k, nbinschan]; for
+        # asymmetric folded systematics dict_logkhalfdiff_folds holds the per-fold
+        # half-difference (same shape).
+        self.dict_logkavg_folds = {}  # [channel][process][syst] -> [k, nbinschan]
+        self.dict_logkhalfdiff_folds = {}  # [channel][process][syst] -> [k, nbinschan]
+        # Per-fold logk delta vs the FULL logk (= logkavg_fold - logkavg_full),
+        # used by the SPARSE split-logk path (multiply the shared systematic factor
+        # by exp(delta . theta)). [channel][process][syst] -> [k, nbinschan].
+        self.dict_logk_folds_delta = {}
+        # continuous-M moment terms (add_mc_stat_moment): term name -> the
+        # per-bin variance convention of M's denominator
+        self.mcstat_moment_variance = {}
         self.dict_logkavg = {}  # [channel][proc][syst]
         self.dict_logkhalfdiff = {}  # [channel][proc][syst]
         self.dict_logkavg_indices = {}
@@ -73,9 +97,33 @@ class TensorWriter:
         # add_external_likelihood_term for details.
         self.external_terms = []
 
-        self.clipSystVariations = False
-        if self.clipSystVariations > 0.0:
+        # Generic auxiliary array bundles (not used by the fit). Each entry is
+        # {"name": str, "datasets": {key: ndarray | list[str]}}; see
+        # add_auxiliary and rabbit.auxiliary.
+        self.auxiliary = []
+
+        # If >0, log-normal systematic variations are clipped so that each bin's
+        # up/down factor k=exp(logk) stays within [1/x, x] with x=clip_syst_variations
+        # (e.g. 10 => [0.1x, 10x]). Tames spurious huge variations in near-empty
+        # bins whose nominal is a stat-cancellation residual. Given as either the
+        # up-factor or the down-fraction (|log| makes 10 and 0.1 equivalent).
+        self.clipSystVariations = clip_syst_variations
+        self.clip = None
+        if self.clipSystVariations and self.clipSystVariations > 0.0:
             self.clip = np.abs(np.log(self.clipSystVariations))
+
+        # If >0, at write time every systematic's logk is set to 0 in any
+        # (bin, process) whose effective sample size n_eff = sumw**2/sumw2 is
+        # below this threshold (in units of effective events; n_eff is
+        # scale-invariant). Such bins are mixed-sign NLO-weight cancellation
+        # residuals where logk = log(syst/nom) is floating-point noise and
+        # nom*exp(logk) blows up. Zeroing logk keeps the (unbiased) nominal but
+        # removes the meaningless systematic lever. Optionally restricted to a
+        # list of process names via zero_syst_low_neff_procs (None => all).
+        self.zeroSystLowNeff = zero_syst_low_neff
+        self.zeroSystLowNeffProcs = (
+            set(zero_syst_low_neff_procs) if zero_syst_low_neff_procs else None
+        )
 
         self.logkepsilon = math.log(
             1e-3
@@ -187,7 +235,13 @@ class TensorWriter:
             )
         self.dict_pseudodata[channel][name] = self.get_flat_values(h)
 
-    def add_process(self, h, name, channel="ch0", signal=False, variances=None):
+    def add_process(
+        self, h, name, channel="ch0", signal=False, variances=None, fold_axis=None
+    ):
+        if fold_axis is not None:
+            return self._add_process_folded(
+                h, name, channel, signal, variances, fold_axis
+            )
         self._check_hist_and_channel(h, channel)
 
         if name in self.dict_norm[channel].keys():
@@ -246,6 +300,282 @@ class TensorWriter:
         self.dict_norm[channel][name] = norm
         self.dict_sumw2[channel][name] = sumw2
 
+    def _add_process_folded(self, h, name, channel, signal, variances, fold_axis):
+        """Add a process whose histogram carries an extra MC-stat fold axis.
+
+        The user fills `h` with an extra categorical/integer axis (named
+        `fold_axis`) assigning each *generated* event to one of `k` folds (all
+        oversampled copies of a generated event in the SAME fold; assignment
+        independent of the fitted observables --
+        docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a). Neither condition can be
+        checked here. The writer:
+          * derives the FULL template by projecting the fold axis out
+            (`h_full = sum_f h[fold=f]`) and registers it via the ordinary
+            add_process path (so sumw / sumw2 / systematics are unchanged), and
+          * keeps the per-fold templates `[k, nbinschan]` and their MC-stat
+            variances (the fold histogram's variances, sum of w^2 per fold) for
+            the cross-fit (two-half / k-fold) de-biasing in the fitter; the
+            variances give the split-noise part of its covariance.
+        The folds always sum to the stored full template: as for any process
+        the full template is clipped at zero (unless allow_negative_expectation),
+        and bins with a negative fold are written without fold structure (each
+        fold the clipped full / k, no split variance). A process without any
+        MC-stat variance is written as MC-stat-exempt (folds = full / k). With
+        `variances` the per-fold variances are scaled by the factor the given
+        variances apply to the full template's own variances.
+        `k` (any k >= 2) is inferred from the size of `fold_axis`. Storage in the
+        output is k times the nominal templates: dense `[k, nbinsfull, nproc]`
+        in dense mode; in sparse mode `[k, nnz]` values on the sparsity pattern
+        of the (sparse) nominal norm, so the folds keep its sparsity.
+        """
+        self._check_hist_and_channel(h, channel)
+        # resolve the fold axis (by name or index) and its size k
+        ax_names = [a.name for a in h.axes]
+        if isinstance(fold_axis, str):
+            if fold_axis not in ax_names:
+                raise ValueError(
+                    f"fold_axis '{fold_axis}' not found in histogram axes {ax_names}"
+                )
+            fold_idx = ax_names.index(fold_axis)
+        else:
+            fold_idx = int(fold_axis)
+        k = h.axes[fold_idx].size
+        if k < 2:
+            raise ValueError(f"fold_axis must have size >= 2, got {k}")
+
+        flow = self.channels[channel]["flow"]
+        # per-fold flat templates and the projected-out full template
+        folds = []
+        fold_vars = []
+        for f in range(k):
+            hf = h[{fold_idx: f}]
+            folds.append(self.get_flat_values(hf, flow))
+            if hf.variances() is None:
+                raise ValueError(
+                    f"The fold histogram of {name} has no variances: the per-fold "
+                    "MC-stat variances are needed (fill it with weight storage)."
+                )
+            fold_vars.append(self.get_flat_variances(hf, flow))
+        norm_folds = np.stack(folds, axis=0)  # [k, nbinschan]
+        sumw2_folds = np.stack(fold_vars, axis=0)  # [k, nbinschan]
+        if not np.all(np.isfinite(norm_folds)) or not np.all(np.isfinite(sumw2_folds)):
+            raise RuntimeError(
+                f"NaN or Inf values encountered in fold templates for {name}!"
+            )
+        full = norm_folds.sum(axis=0)
+        if variances is not None:
+            # the full variances are overridden: the factor by which they change
+            # the full template's own variances scales the per-fold ones too
+            var_given = self.get_flat_variances(variances, flow)
+            var_hist = self.get_flat_variances(h[{fold_idx: sum}], flow)
+            scale = np.where(
+                var_hist > 0.0, var_given / np.where(var_hist > 0.0, var_hist, 1.0), 1.0
+            )
+            sumw2_folds = sumw2_folds * scale[None, :]
+        if not np.any(sumw2_folds):
+            # declared without MC-stat uncertainty (e.g. excluded from
+            # bin-by-bin stat): MC-stat-exempt like a process without folds,
+            # so the de-biasing does not act on noise declared absent
+            logger.info(
+                f"Process {name} in channel {channel} has no MC-stat variance: "
+                "written without fold structure (MC-stat-exempt)."
+            )
+            if not self.allow_negative_expectation:
+                full = np.maximum(full, 0.0)  # as add_process stores it
+            norm_folds = np.broadcast_to(full / k, norm_folds.shape).copy()
+        elif not self.allow_negative_expectation:
+            # add_process clips the full template at zero; the folds must keep
+            # summing to the stored template and every half prediction must
+            # stay non-negative, so entries with a negative fold are written
+            # without fold structure: each fold the clipped full / k, no split
+            # variance
+            bad = np.any(norm_folds < 0.0, axis=0)
+            if np.any(bad):
+                norm_folds[:, bad] = np.maximum(full[bad], 0.0)[None, :] / k
+                sumw2_folds[:, bad] = 0.0
+                logger.warning(
+                    f"Process {name} in channel {channel}: {np.count_nonzero(bad)} "
+                    "bins have a negative fold template (negative weights); they "
+                    "are written without fold structure (each fold the clipped "
+                    "full template / k, no MC-stat split), so the de-biasing "
+                    "does not act on them."
+                )
+        h_full = h[{fold_idx: sum}]
+
+        # register the full template through the ordinary (unfolded) path so
+        # sumw / sumw2 and all downstream machinery are identical to a normal
+        # process. variances default to the full hist's variances (= sum of
+        # fold variances), which is what BB-lite needs.
+        self.add_process(
+            h_full, name, channel=channel, signal=signal, variances=variances
+        )
+        self.dict_norm_folds[channel][name] = norm_folds.astype(self.dtype)
+        self.dict_sumw2_folds[channel][name] = sumw2_folds.astype(self.dtype)
+        self.fold_k[channel][name] = k
+
+    def _common_fold_k(self):
+        """Number of MC-stat folds, or None if no process was added with a
+        fold_axis. All folded processes must share it."""
+        kset = {k for c in self.channels for k in self.fold_k[c].values()}
+        if not kset:
+            return None
+        if len(kset) != 1:
+            raise NotImplementedError(
+                f"All folded processes must share a common number of folds k; "
+                f"got {sorted(kset)}."
+            )
+        return kset.pop()
+
+    def _sparse_fold_values(self, kfold, indices, values, procs, systs):
+        """Sparse-mode fold templates on the canonical sparse norm pattern.
+
+        Returns ``norm_folds`` [k, nnz] (the fold values at each stored (bin,
+        proc) entry of the sparse norm, in the same order), ``sumw2_folds``
+        [k, nnz] (their MC-stat variances; zero for processes without folds,
+        whose fold templates are exactly norm/k) and, if systematics
+        were added with a fold_axis, the split-logk deltas ``logk_folds_delta``
+        [k, nnz, nfolded] with the global indices of the folded systematics.
+        Storage is k times the sparse norm (plus k*nfolded times it for the
+        deltas), i.e. the folds inherit the sparsity of the nominal templates.
+
+        A fold entry is kept only where the full template is non-zero. Fold
+        values at a (bin, proc) whose full template is exactly zero (folds that
+        cancel, e.g. with negative weights) have no full-sample counterpart and
+        are dropped with a warning; they sum to zero, so the folds still sum to
+        the full template.
+        """
+        rows = indices[:, 0]
+        cols = indices[:, 1]
+        chans = list(self.channels.keys())
+        nprocs = len(procs)
+        starts = np.cumsum([0] + [self.nbinschan[c] for c in chans])
+        # group the entries by (channel, process)
+        key = (np.searchsorted(starts, rows, side="right") - 1) * nprocs + cols
+        order = np.argsort(key, kind="stable")
+        bounds = np.searchsorted(key[order], np.arange(len(chans) * nprocs + 1))
+
+        folded_systs = sorted(
+            {
+                s
+                for c in chans
+                for p in self.dict_logk_folds_delta[c]
+                for s in self.dict_logk_folds_delta[c][p]
+            },
+            key=systs.index,
+        )
+        norm_folds = np.empty([kfold, len(values)], self.dtype)
+        sumw2_folds = np.zeros([kfold, len(values)], self.dtype)
+        logk_folds_delta = None
+        folded_syst_idx = None
+        if folded_systs:
+            logk_folds_delta = np.zeros(
+                [kfold, len(values), len(folded_systs)], self.dtype
+            )
+            folded_syst_idx = np.array(
+                [systs.index(s) for s in folded_systs], dtype=np.int64
+            )
+
+        ndropped = 0
+        for ichan, chan in enumerate(chans):
+            for iproc, proc in enumerate(procs):
+                igroup = ichan * nprocs + iproc
+                sel = order[bounds[igroup] : bounds[igroup + 1]]
+                local = rows[sel] - starts[ichan]
+                folds = self.dict_norm_folds[chan].get(proc)
+                if folds is None:
+                    norm_folds[:, sel] = values[sel][None, :] / kfold
+                    continue
+                norm_folds[:, sel] = folds[:, local]
+                sumw2_folds[:, sel] = self.dict_sumw2_folds[chan][proc][:, local]
+                on_support = np.zeros(folds.shape[1], dtype=bool)
+                on_support[local] = True
+                ndropped += np.count_nonzero(np.any(folds != 0.0, axis=0) & ~on_support)
+                deltas = self.dict_logk_folds_delta[chan].get(proc, {})
+                for j, s in enumerate(folded_systs):
+                    if s in deltas:
+                        logk_folds_delta[:, sel, j] = deltas[s][:, local]
+        if ndropped:
+            logger.warning(
+                f"{ndropped} (bin, process) entries have non-zero MC-stat fold "
+                "templates but an exactly zero full template; their fold values "
+                "are dropped from the sparse fold storage."
+            )
+        return norm_folds, sumw2_folds, logk_folds_delta, folded_syst_idx
+
+    MCSTAT_MOMENT_VARIANCES = ("bb_inflated", "bare")
+
+    def add_mc_stat_moment(self, M, param_names, *, variance, name="mcstat_M"):
+        """Frozen MC-stat noise-floor matrix for the continuous-M de-biasing.
+
+        ``M`` is the ``nparams x nparams`` noise floor
+        ``M_ij = sum_b (sum_{e in b} w_e^2 s_i(e) s_j(e)) / V_b`` accumulated in
+        the event loop at the expansion point
+        (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §1). With ``--mcStatDebias
+        continuousM`` it is added to the NLL as the de-attenuation penalty
+        ``-1/2 theta^T M theta`` (an external quadratic term with Hessian
+        ``-M``), which de-biases the central value and gives curvature
+        ``H_data - M``; with any other ``--mcStatDebias`` the fitter ignores it.
+        ``param_names`` label the rows/cols of ``M`` and are resolved against
+        the fit parameter list at fit time.
+
+        Denominator: ``V_b`` must be the same per-bin variance the fit's per-bin
+        term uses, which depends on whether the fit runs with bin-by-bin stat.
+        With it ON (any type or mode) that is the inflated
+        ``mu_b + sum_proc sumw2_b`` (data stat + MC stat); with it OFF the bare
+        data (chisq) or expected (Poisson) variance. Using the bare variance
+        under bin-by-bin stat makes ``M`` roughly a factor ~2 too large, so
+        ``H_data - M`` goes non-positive-definite and the fit diverges
+        (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §1b). The convention is recorded
+        with the term, and the fitter refuses an ``M`` whose convention does not
+        match its bin-by-bin stat setting.
+
+        ``M`` is always the full moment of the template noise. Where the
+        bin-by-bin stat variance moves with the parameters (multiplicative types
+        in full mode, ``--binByBinStatDynamic``, and the overall yield in lite
+        mode), the profiled likelihood already removes part of it; the fitter
+        computes that part from ``sumw2`` and subtracts only the rest.
+
+        Parameters
+        ----------
+        M : (n, n) array_like
+            Symmetric frozen noise-floor matrix (the user is responsible for
+            symmetry; only the de-attenuation penalty is formed here).
+        param_names : sequence of str
+            Length-``n`` parameter names indexing ``M``.
+        variance : {"bb_inflated", "bare"}
+            The per-bin variance ``V_b`` used in the denominator of ``M``:
+            ``"bb_inflated"`` (``mu_b + sum_proc sumw2_b``, for fits with
+            bin-by-bin stat) or ``"bare"`` (for fits without it). Required.
+        name : str
+            External-term label (default ``"mcstat_M"``); must start with
+            ``"mcstat"``, which is how the fitter recognizes the term.
+        """
+        import hist as _hist
+
+        if variance not in self.MCSTAT_MOMENT_VARIANCES:
+            raise ValueError(
+                f"add_mc_stat_moment: variance must be one of "
+                f"{self.MCSTAT_MOMENT_VARIANCES}, got {variance!r}"
+            )
+        if not str(name).startswith("mcstat"):
+            raise ValueError(
+                f"add_mc_stat_moment: name must start with 'mcstat', got {name!r}"
+            )
+        M = np.asarray(M, dtype=self.dtype)
+        names = list(param_names)
+        if M.shape != (len(names), len(names)):
+            raise ValueError(
+                f"add_mc_stat_moment: M shape {M.shape} incompatible with "
+                f"{len(names)} param_names"
+            )
+        ax0 = _hist.axis.StrCategory(names, name="mcstat_params0")
+        ax1 = _hist.axis.StrCategory(names, name="mcstat_params1")
+        h = _hist.Hist(ax0, ax1, storage=_hist.storage.Double())
+        # hess = -M  ->  +1/2 x^T H x = -1/2 theta^T M theta
+        h.view(flow=False)[...] = -M
+        self.add_external_likelihood_term(hess=h, name=name)
+        self.mcstat_moment_variance[name] = variance
+
     def add_channel(self, axes, name=None, masked=False, flow=False):
         if flow and masked is False:
             raise NotImplementedError(
@@ -258,6 +588,12 @@ class TensorWriter:
         self.nbinschan[name] = ibins
         self.dict_norm[name] = {}
         self.dict_sumw2[name] = {}
+        self.dict_norm_folds[name] = {}
+        self.dict_sumw2_folds[name] = {}
+        self.fold_k[name] = {}
+        self.dict_logkavg_folds[name] = {}
+        self.dict_logkhalfdiff_folds[name] = {}
+        self.dict_logk_folds_delta[name] = {}
         self.dict_beta_variations[name] = {}
 
         # add masked channels last
@@ -395,6 +731,10 @@ class TensorWriter:
         if not isinstance(process, (list, tuple, np.ndarray)):
             process = [process]
 
+        # for a single process, a flat [up, down] is one asymmetric uncertainty
+        if len(process) == 1 and np.ndim(uncertainty) == 1 and len(uncertainty) == 2:
+            uncertainty = [uncertainty]
+
         if not isinstance(uncertainty, (list, tuple, np.ndarray)):
             uncertainty = [uncertainty]
 
@@ -402,6 +742,9 @@ class TensorWriter:
             raise RuntimeError(
                 f"uncertainty must be either a scalar or list with the same length as the list of processes but len(process) = {len(process)} and len(uncertainty) = {len(uncertainty)}"
             )
+        # a single uncertainty applies to every process
+        if len(uncertainty) == 1:
+            uncertainty = list(uncertainty) * len(process)
 
         var_name_out = name
 
@@ -431,7 +774,7 @@ class TensorWriter:
                         logkup_proc,
                         logkdown_proc,
                         name,
-                        process,
+                        p,
                         channel,
                         symmetrize=symmetrize,
                         add_to_data_covariance=add_to_data_covariance,
@@ -467,7 +810,7 @@ class TensorWriter:
                         logkup_proc,
                         logkdown_proc,
                         name,
-                        process,
+                        p,
                         channel,
                         symmetrize=symmetrize,
                         add_to_data_covariance=add_to_data_covariance,
@@ -1009,7 +1352,7 @@ class TensorWriter:
                     logk_vals,
                     self.logkepsilon,
                 )
-                if self.clipSystVariations > 0.0:
+                if self.clipSystVariations and self.clipSystVariations > 0.0:
                     logk_vals = np.clip(logk_vals, -self.clip, self.clip)
             elif systematic_type == "normal":
                 logk_vals = kfactor * (syst_at_pos - norm_at_pos)
@@ -1122,17 +1465,43 @@ class TensorWriter:
         add_to_data_covariance=False,
         as_difference=False,
         syst_axes=None,
+        fold_axis=None,
         **kargs,
     ):
         """
         h: either a single histogram with the systematic variation if mirror=True or a list of two histograms with the up and down variation
         as_difference: if True, interpret the histogram values as the difference with respect to the nominal (i.e. the absolute variation is norm + h)
+        fold_axis: optional name of an MC-stat fold axis carried by `h` (the SAME
+                   axis used for add_process). When given, the systematic's logk is
+                   SPLIT per fold (stored as hlogk_folds) so its template noise is
+                   also de-biased by the two-half cross-fit; the full systematic is
+                   registered by projecting the fold axis out. Omit (default) to
+                   share one logk across folds (recommended; the dominant
+                   nominal-template noise is already de-biased via norm^A.norm^B).
+                   Minimal support: dense, single-hist (mirror=True), no other
+                   extra syst axes.
         syst_axes: optional list of axis names in h that represent independent systematics.
                    If None (default) and h is a hist-like object with axes beyond the channel,
                    the extra axes are auto-detected and each bin combination becomes a separate
                    systematic with name "{name}_{label_0}_{label_1}_...". Pass an empty list
                    to disable auto-detection.
         """
+
+        if fold_axis is not None:
+            return self._add_systematic_folded(
+                h,
+                name,
+                process,
+                channel,
+                kfactor,
+                mirror,
+                symmetrize,
+                add_to_data_covariance,
+                as_difference,
+                syst_axes,
+                fold_axis,
+                **kargs,
+            )
 
         # Fast batched path for SparseHist multi-systematic input. Conditions:
         #   - extra (systematic) axes are present
@@ -1256,6 +1625,179 @@ class TensorWriter:
             var_name_out, add_to_data_covariance=add_to_data_covariance, **kargs
         )
 
+    def _add_systematic_folded(
+        self,
+        h,
+        name,
+        process,
+        channel,
+        kfactor,
+        mirror,
+        symmetrize,
+        add_to_data_covariance,
+        as_difference,
+        syst_axes,
+        fold_axis,
+        **kargs,
+    ):
+        """Add a systematic whose variation histogram(s) carry an MC-stat fold
+        axis, SPLITTING logk per fold (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a).
+        The full systematic is registered by projecting the fold axis out;
+        per-fold logkavg (and, for an asymmetric symmetrize mode, per-fold
+        logkhalfdiff) [k, nbinschan] are stored for the cross-fit so the
+        systematic's own template noise is de-biased. In sparse mode only the
+        per-fold delta against the full logk is stored, over the folded
+        systematics and the sparse norm pattern (log_normal, symmetric only).
+
+        `h` is either a single histogram (mirror=True, symmetric) or a list
+        [up, down] of two histograms (asymmetric); both must carry the named
+        fold_axis (the only extra axis beyond the channel). The process must have
+        been added with the SAME fold_axis. The histograms must be hist.Hist (not
+        SparseHist); the 'linear'/'quadratic' symmetrize modes (which split into
+        two systematics) are not supported with folds."""
+        is_pair = isinstance(h, (list, tuple))
+        h0 = h[0] if is_pair else h
+        if self.sparse and self._issparse(h0):
+            raise NotImplementedError("fold_axis systematics: sparse not supported.")
+        if not is_pair and not mirror:
+            raise RuntimeError(
+                "Only one histogram given but mirror=False, can not construct a variation"
+            )
+        if is_pair and symmetrize in ("linear", "quadratic"):
+            raise NotImplementedError(
+                "fold_axis systematics do not support the 'linear'/'quadratic' "
+                "symmetrize modes (they split into two systematics)."
+            )
+        if process not in self.dict_norm_folds[channel]:
+            raise RuntimeError(
+                f"add_systematic(fold_axis=...): process '{process}' has no fold "
+                f"templates; add it with the same fold_axis first."
+            )
+        norm_folds = self.dict_norm_folds[channel][process]  # [k, nbinschan]
+        k = norm_folds.shape[0]
+        ax_names = [a.name for a in h0.axes]
+        if isinstance(fold_axis, str):
+            if fold_axis not in ax_names:
+                raise ValueError(
+                    f"fold_axis '{fold_axis}' not found in axes {ax_names}"
+                )
+            fold_idx = ax_names.index(fold_axis)
+        else:
+            fold_idx = int(fold_axis)
+        if h0.axes[fold_idx].size != k:
+            raise ValueError(
+                f"systematic fold axis size {h0.axes[fold_idx].size} != process k={k}"
+            )
+
+        flow = self.channels[channel]["flow"]
+        systematic_type = "normal" if add_to_data_covariance else self.systematic_type
+
+        # full logkavg (vs the full nominal) for the sparse split-logk delta
+        norm_full = self.dict_norm[channel][process]
+        if self._issparse(norm_full):
+            _dense = np.zeros([norm_folds.shape[1]], self.dtype)
+            _dense[norm_full.indices] = norm_full.data
+            norm_full = _dense
+        if is_pair:
+            up_full = self.get_flat_values(h[0][{fold_idx: sum}], flow=flow)
+            down_full = self.get_flat_values(h[1][{fold_idx: sum}], flow=flow)
+            if as_difference:
+                up_full = norm_full + up_full
+                down_full = norm_full + down_full
+            lu_full = self.get_logk(
+                up_full, norm_full, kfactor, systematic_type=systematic_type
+            )
+            ld_full = -self.get_logk(
+                down_full, norm_full, kfactor, systematic_type=systematic_type
+            )
+            if symmetrize == "conservative":
+                logkavg_full = np.where(
+                    np.abs(lu_full) > np.abs(ld_full), lu_full, ld_full
+                )
+            else:
+                logkavg_full = 0.5 * (lu_full + ld_full)
+        else:
+            syst_full = self.get_flat_values(h[{fold_idx: sum}], flow=flow)
+            if as_difference:
+                syst_full = norm_full + syst_full
+            logkavg_full = self.get_logk(
+                syst_full, norm_full, kfactor, systematic_type=systematic_type
+            )
+
+        # per-fold logkavg (+ logkhalfdiff for asymmetric) vs the per-fold nominal
+        logkavg_folds = np.zeros_like(norm_folds)
+        logkhalfdiff_folds = np.zeros_like(norm_folds)
+        is_asym = False
+        for f in range(k):
+            norm_f = norm_folds[f]
+            if is_pair:
+                up_f = self.get_flat_values(h[0][{fold_idx: f}], flow=flow)
+                down_f = self.get_flat_values(h[1][{fold_idx: f}], flow=flow)
+                if as_difference:
+                    up_f = norm_f + up_f
+                    down_f = norm_f + down_f
+                lu = self.get_logk(
+                    up_f, norm_f, kfactor, systematic_type=systematic_type
+                )
+                ld = -self.get_logk(
+                    down_f, norm_f, kfactor, systematic_type=systematic_type
+                )
+                if symmetrize == "conservative":
+                    logkavg_folds[f] = np.where(np.abs(lu) > np.abs(ld), lu, ld)
+                elif symmetrize == "average":
+                    logkavg_folds[f] = 0.5 * (lu + ld)
+                else:  # asymmetric: keep the half-difference
+                    is_asym = True
+                    logkavg_folds[f] = 0.5 * (lu + ld)
+                    logkhalfdiff_folds[f] = 0.5 * (lu - ld)
+            else:
+                syst_f = self.get_flat_values(h[{fold_idx: f}], flow=flow)
+                if as_difference:
+                    syst_f = norm_f + syst_f
+                logkavg_folds[f] = self.get_logk(
+                    syst_f, norm_f, kfactor, systematic_type=systematic_type
+                )
+
+        # register the FULL systematic by projecting the fold axis out
+        if is_pair:
+            h_full = [h[0][{fold_idx: sum}], h[1][{fold_idx: sum}]]
+        else:
+            h_full = h[{fold_idx: sum}]
+        self.add_systematic(
+            h_full,
+            name,
+            process,
+            channel,
+            kfactor=kfactor,
+            mirror=mirror,
+            symmetrize=symmetrize,
+            add_to_data_covariance=add_to_data_covariance,
+            as_difference=as_difference,
+            syst_axes=syst_axes,
+            **kargs,
+        )
+        if is_asym and self.sparse:
+            raise NotImplementedError(
+                "sparse split-logk does not support asymmetric folded systematics "
+                "(symmetric symmetrize modes only)."
+            )
+
+        # store the per-fold logk under the resolved (full) systematic name
+        self.dict_logkavg_folds[channel].setdefault(process, {})
+        self.dict_logkavg_folds[channel][process][name] = logkavg_folds.astype(
+            self.dtype
+        )
+        # per-fold delta vs the full logk (for the sparse split-logk path)
+        self.dict_logk_folds_delta[channel].setdefault(process, {})
+        self.dict_logk_folds_delta[channel][process][name] = (
+            logkavg_folds - logkavg_full[None, :]
+        ).astype(self.dtype)
+        if is_asym:
+            self.dict_logkhalfdiff_folds[channel].setdefault(process, {})
+            self.dict_logkhalfdiff_folds[channel][process][name] = (
+                logkhalfdiff_folds.astype(self.dtype)
+            )
+
     def add_beta_variations(
         self,
         h,
@@ -1323,12 +1865,74 @@ class TensorWriter:
             )
         return np.array([ax.value(i) for i in range(len(ax))], dtype=object)
 
-    def add_external_likelihood_term(self, grad=None, hess=None, name=None):
+    @staticmethod
+    def _flow_bin_error(name, what, count, sparse=False):
+        hint = (
+            " A wums.SparseHist is indexed in the with-flow layout (axis.extent "
+            "bins per axis): with the default overflow=True a matrix over n "
+            "parameters is (n+1) x (n+1), the parameters in its first n rows "
+            "and columns. Build the axes with overflow=False for an (n, n) "
+            "matrix."
+            if sparse
+            else ""
+        )
+        return ValueError(
+            f"External likelihood term '{name}': {what} has {count} nonzero "
+            "value(s) in flow (underflow/overflow) bins of its StrCategory axes. "
+            "A flow bin is not a parameter, so these cannot be stored (filling a "
+            f"label that is missing from the axes lands in the overflow bin).{hint}"
+        )
+
+    def _check_no_flow_content(self, h, name, what):
+        """Refuse nonzero values in the flow bins of a dense external-term hist,
+        which ``h.values()`` would otherwise drop without a word."""
+        full = np.asarray(h.values(flow=True))
+        regular = []
+        for ax in h.axes:
+            u = SparseHist._underflow_offset(ax)
+            regular.append(slice(u, u + len(ax)))
+        count = int(np.count_nonzero(full) - np.count_nonzero(full[tuple(regular)]))
+        if count:
+            raise self._flow_bin_error(name, what, count)
+
+    def _sparse_hess_entries(self, hess, name):
+        """(rows, cols, values) of a SparseHist Hessian, indexed by parameter.
+
+        The SparseHist's internal flat (indices, values) buffers are read
+        directly: going through ``to_flat_csr`` would do an O(nnz log nnz)
+        sort that is not needed here, since the stored representation is
+        unordered. The flat indices run over the with-flow layout, i.e.
+        ``axis.extent`` bins per axis, which for a StrCategory axis includes
+        the overflow bin unless the axis was built with ``overflow=False``.
+        They are unravelled in that layout and shifted to the parameter list.
+        A flow bin is not a parameter: a nonzero entry in one is refused, an
+        explicitly stored zero is dropped.
+        """
+        ax0, ax1 = hess.axes
+        flat = np.asarray(hess._flat_indices, dtype=np.int64)
+        vals = np.asarray(hess._values, dtype=self.dtype)
+        rows, cols = np.divmod(flat, int(ax1.extent))
+        if int(ax0.extent) == len(ax0) and int(ax1.extent) == len(ax1):
+            # no flow bins: the with-flow layout is the parameter layout
+            return rows, cols, vals
+        rows -= SparseHist._underflow_offset(ax0)
+        cols -= SparseHist._underflow_offset(ax1)
+        regular = (rows >= 0) & (rows < len(ax0)) & (cols >= 0) & (cols < len(ax1))
+        if not regular.all():
+            count = int(np.count_nonzero(vals[~regular]))
+            if count:
+                raise self._flow_bin_error(name, "hess", count, sparse=True)
+            rows, cols, vals = rows[regular], cols[regular], vals[regular]
+        return rows, cols, vals
+
+    def add_external_likelihood_term(
+        self, grad=None, hess=None, name=None, mean=None, const=None, lognorm=None
+    ):
         """Add an additive quadratic term to the negative log-likelihood.
 
         The term has the form
 
-            L_ext(x) = g^T x_sub + 0.5 * x_sub^T H x_sub
+            L_ext(x) = g^T x_sub + 0.5 * x_sub^T H x_sub + const  [+ lognorm]
 
         where ``x_sub`` is the slice of the full fit parameter vector
         corresponding to the parameters identified by the StrCategory axes
@@ -1337,11 +1941,20 @@ class TensorWriter:
         strings and resolved against the full parameter list (POIs + systs)
         at fit time.
 
+        To declare a Gaussian prior ``N(mu, C)``, the recommended form is to
+        pass ``hess`` (= ``C^-1``) together with ``mean`` and let this method
+        derive ``grad = -H mu`` and the scalars for you. Building ``grad``
+        yourself works too, but then a *dense* ``hess`` is required for the
+        scalars to be derived automatically at load time -- with a sparse
+        ``hess`` there is no cheap way to recover ``mu`` from ``g``, and the
+        term stays uncentered. See :mod:`rabbit.external_likelihood`.
+
         Parameters
         ----------
         grad : hist.Hist, optional
             1D histogram with one ``hist.axis.StrCategory`` axis whose bin
             labels are parameter names. Values are the gradient ``g``.
+            Mutually exclusive with ``mean``.
         hess : hist.Hist or wums.SparseHist, optional
             2D histogram with two ``hist.axis.StrCategory`` axes; both must
             have identical bin labels equal to the gradient parameter list
@@ -1349,14 +1962,48 @@ class TensorWriter:
             be a dense ``hist.Hist`` or a ``wums.SparseHist`` for sparse
             storage. ``H`` should be symmetric (the formula is
             ``0.5 x^T H x``); the user is responsible for symmetrizing.
+            A SparseHist is laid out over its axes' flow bins too, so with
+            the default ``overflow=True`` it is ``(n+1) x (n+1)``; build the
+            axes with ``overflow=False`` for an ``(n, n)`` matrix. Nonzero
+            values in flow bins are refused, for ``grad``, ``hess`` and
+            ``mean``, dense or sparse: a flow bin is not a parameter.
         name : str, optional
             Identifier for this term. Auto-generated if not provided.
             Multiple terms can be added by calling this method repeatedly.
+        mean : hist.Hist or array-like, optional
+            The prior mean ``mu``, in the same parameter order as ``hess``.
+            Requires ``hess`` and forbids ``grad``. Sets ``g = -H mu`` and
+            ``const = 0.5 mu^T H mu``; the latter needs only a matvec, so
+            this is also the way to get a *sparse* Gaussian term centered
+            correctly. If a 1D ``hist.Hist`` is given its axis labels are
+            checked against the Hessian's.
+        const : float, optional
+            Override for the centering constant ``0.5 mu^T H mu``. Rarely
+            needed; use ``mean`` instead. Passing ``0.0`` explicitly is
+            meaningful -- it records "this really is zero" and suppresses
+            the automatic derivation at load time.
+        lognorm : float, optional
+            Override for the Gaussian log-normalization
+            ``0.5 (k log 2pi - log det H)``, added to the full NLL only.
+            Supply this for a sparse Gaussian term if you want
+            ``nllvalfull`` to be a true -log L; it is not derived from a
+            sparse Hessian automatically.
         """
         if grad is None and hess is None:
             raise ValueError(
                 "add_external_likelihood_term requires at least one of grad or hess"
             )
+        if mean is not None:
+            if hess is None:
+                raise ValueError(
+                    "add_external_likelihood_term: mean= requires hess= "
+                    "(the prior mean is only meaningful together with H = C^-1)"
+                )
+            if grad is not None:
+                raise ValueError(
+                    "add_external_likelihood_term: pass either mean= or grad=, "
+                    "not both (grad is derived as -H mu when mean is given)"
+                )
 
         if name is None:
             name = f"ext{len(self.external_terms)}"
@@ -1373,7 +2020,13 @@ class TensorWriter:
                     f"grad must be a 1D histogram, got {type(grad).__name__} with "
                     f"{len(grad.axes) if hasattr(grad, 'axes') else 0} axes"
                 )
+            if isinstance(grad, SparseHist):
+                raise TypeError(
+                    "grad must be a dense hist.Hist; wums.SparseHist is only "
+                    "supported for hess"
+                )
             grad_params = self._strcategory_labels(grad.axes[0])
+            self._check_no_flow_content(grad, name, "grad")
             grad_values = np.asarray(grad.values()).flatten().astype(self.dtype)
             if len(grad_values) != len(grad_params):
                 raise RuntimeError(
@@ -1407,30 +2060,63 @@ class TensorWriter:
                 params = hess_params0
 
             if isinstance(hess, SparseHist):
-                # Access the SparseHist's internal flat (indices, values)
-                # buffers directly. Going through ``to_flat_csr`` would do an
-                # O(nnz log nnz) sort that we don't need here, since the
-                # downstream representation is unordered (rows, cols, values).
-                # The flat indices live in the with-flow layout of the dense
-                # shape, but for StrCategory axes with overflow=False the
-                # extents equal the sizes so there are no flow bins to drop.
-                n = len(params)
-                flat = np.asarray(hess._flat_indices, dtype=np.int64)
-                vals = np.asarray(hess._values, dtype=self.dtype)
-                rows, cols = np.divmod(flat, n)
-                hess_sparse = (rows, cols, vals)
+                hess_sparse = self._sparse_hess_entries(hess, name)
             elif self._issparse(hess):
                 raise ValueError(
                     "raw scipy sparse hess inputs are not supported; "
                     "wrap in wums.SparseHist with the parameter axes attached"
                 )
             else:
+                self._check_no_flow_content(hess, name, "hess")
                 hess_dense = np.asarray(hess.values()).astype(self.dtype)
                 if hess_dense.shape != (len(params), len(params)):
                     raise RuntimeError(
                         f"hess shape {hess_dense.shape} does not match "
                         f"params length {len(params)}"
                     )
+
+        # Gaussian prior declared as (H, mu): derive g = -H mu and the centering
+        # constant 0.5 mu^T H mu. Both need only a matvec, so this path works
+        # for a sparse H too -- which the load-time derivation cannot, since
+        # recovering mu from g there would take a sparse solve.
+        if mean is not None:
+            if isinstance(mean, SparseHist):
+                raise TypeError(
+                    "mean must be a dense hist.Hist or array-like; "
+                    "wums.SparseHist is only supported for hess"
+                )
+            if hasattr(mean, "axes"):
+                if len(mean.axes) != 1:
+                    raise ValueError(
+                        f"mean must be a 1D histogram, got {len(mean.axes)} axes"
+                    )
+                mean_params = self._strcategory_labels(mean.axes[0])
+                self._check_no_flow_content(mean, name, "mean")
+                if not np.array_equal(params, mean_params):
+                    raise ValueError(
+                        "mean and hess must use the same parameter list in the "
+                        f"same order; got mean params {mean_params.tolist()} vs "
+                        f"hess params {np.asarray(params).tolist()}"
+                    )
+                mu = np.asarray(mean.values()).flatten().astype(self.dtype)
+            else:
+                mu = np.asarray(mean, dtype=self.dtype).ravel()
+                if len(mu) != len(params):
+                    raise RuntimeError(
+                        f"mean length {len(mu)} does not match params length "
+                        f"{len(params)}"
+                    )
+
+            if hess_dense is not None:
+                Hmu = hess_dense @ mu
+            else:
+                rows, cols, vals = hess_sparse
+                Hmu = np.zeros(len(params), dtype=self.dtype)
+                np.add.at(Hmu, rows, vals * mu[cols])
+
+            grad_values = (-Hmu).astype(self.dtype)
+            if const is None:
+                const = float(0.5 * mu @ Hmu)
 
         self.external_terms.append(
             {
@@ -1439,8 +2125,32 @@ class TensorWriter:
                 "grad_values": grad_values,
                 "hess_dense": hess_dense,
                 "hess_sparse": hess_sparse,
+                "const": None if const is None else float(const),
+                "lognorm": None if lognorm is None else float(lognorm),
             }
         )
+
+    def add_auxiliary(self, name, datasets):
+        """Store a named bundle of arbitrary arrays in the output.
+
+        The bundle is written under the top-level ``auxiliary`` HDF5 group and
+        exposed on the read side as ``FitInputData.auxiliary[name]``. It is not
+        used by the fit itself; it is a side channel for ParamModels to carry
+        pre-computed inputs (e.g. a response matrix) that must stay consistent
+        with the datacard. See :mod:`rabbit.auxiliary`.
+
+        Parameters
+        ----------
+        name : str
+            Bundle identifier (the auxiliary subgroup name). Must be unique.
+        datasets : dict
+            ``{key: np.ndarray | list[str]}``. Numeric arrays round-trip
+            bit-for-bit (dtype + shape); 1-D string lists round-trip as
+            ``list[str]``.
+        """
+        if any(a["name"] == name for a in self.auxiliary):
+            raise RuntimeError(f"auxiliary '{name}' already added")
+        self.auxiliary.append({"name": name, "datasets": dict(datasets)})
 
     @staticmethod
     def _sparse_values_at(sparse_csr, indices):
@@ -1490,9 +2200,10 @@ class TensorWriter:
                 self.logkepsilon * np.ones_like(_logk),
             )
 
-            # FIXME does this actually take effect since _logk_view is normally returned?
-            if self.clipSystVariations > 0.0:
-                _logk = np.clip(_logk, -self.clip, self.clip)
+            # Clip the value that is actually returned (previously applied to
+            # _logk, which is not returned, so the clip never took effect here).
+            if self.clipSystVariations and self.clipSystVariations > 0.0:
+                _logk_view = np.clip(_logk_view, -self.clip, self.clip)
 
             return _logk_view
         elif systematic_type == "normal":
@@ -1521,7 +2232,7 @@ class TensorWriter:
                 _logk,
                 self.logkepsilon,
             )
-            if self.clipSystVariations > 0.0:
+            if self.clipSystVariations and self.clipSystVariations > 0.0:
                 _logk = np.clip(_logk, -self.clip, self.clip)
             return _logk
         elif systematic_type == "normal":
@@ -1605,7 +2316,82 @@ class TensorWriter:
             for group in groups:
                 self.dict_systgroups[group].add(name)
 
+    def _zero_low_neff_systematics(self):
+        """Zero every systematic's logk in (bin, process) with low effective
+        sample size n_eff = sumw**2 / sumw2 < zeroSystLowNeff.
+
+        Runs at the start of write() (before the tensors are assembled). Leaves
+        the nominal (dict_norm), sumw2 and data untouched — only the stored logk
+        values (both the average and, for asymmetric systematics, the halfdiff)
+        are set to 0 in the flagged bins. See the __init__ note for the physics.
+        """
+        thr = self.zeroSystLowNeff
+        if not thr or thr <= 0.0:
+            return
+
+        procs_filter = self.zeroSystLowNeffProcs  # None => all processes
+        zeroed_per_proc = defaultdict(int)
+
+        for channel in self.dict_logkavg:
+            for proc in self.dict_logkavg[channel]:
+                if procs_filter is not None and proc not in procs_filter:
+                    continue
+
+                sumw2 = np.asarray(self.dict_sumw2[channel][proc], dtype=np.float64)
+                norm_raw = self.dict_norm[channel][proc]
+                if self._issparse(norm_raw):
+                    # scipy CSR: densify to a per-bin nominal (zeros elsewhere)
+                    norm = np.zeros_like(sumw2)
+                    norm[np.asarray(norm_raw.indices, dtype=np.int64)] = norm_raw.data
+                else:
+                    norm = np.asarray(norm_raw, dtype=np.float64)
+
+                ok = (norm > 0.0) & (sumw2 > 0.0)
+                neff = np.full(norm.shape, np.inf)
+                neff[ok] = norm[ok] ** 2 / sumw2[ok]
+                mask_bins = ok & (neff < thr)  # per-bin, this (channel, proc)
+                if not mask_bins.any():
+                    continue
+
+                zeroed_per_proc[proc] += int(mask_bins.sum())
+                masked_idx = np.where(mask_bins)[0]
+
+                for dict_logk, dict_idx in (
+                    (self.dict_logkavg, self.dict_logkavg_indices),
+                    (self.dict_logkhalfdiff, self.dict_logkhalfdiff_indices),
+                ):
+                    proc_systs = dict_logk.get(channel, {}).get(proc, {})
+                    for syst in proc_systs:
+                        if self.sparse:
+                            # values stored densely per nnz; bin index lives in
+                            # the parallel indices dict, shape (nnz, 1)
+                            idx = np.asarray(dict_idx[channel][proc][syst]).reshape(-1)
+                            vals = np.asarray(proc_systs[syst], dtype=np.float64)
+                            drop = np.isin(idx, masked_idx)
+                            if drop.any():
+                                vals = vals.copy()
+                                vals[drop] = 0.0
+                                proc_systs[syst] = vals
+                        else:
+                            # full-size dense array indexed by flat bin
+                            arr = np.asarray(proc_systs[syst], dtype=np.float64).copy()
+                            arr[mask_bins] = 0.0
+                            proc_systs[syst] = arr
+
+        for proc, n in sorted(zeroed_per_proc.items()):
+            logger.info(
+                f"--zeroSystLowNeff {thr}: zeroed all systematics' logk in "
+                f"{n} bin(s) for process '{proc}' (n_eff < {thr})"
+            )
+        if not zeroed_per_proc:
+            logger.info(
+                f"--zeroSystLowNeff {thr}: no (bin, process) below the n_eff "
+                "threshold; nothing zeroed"
+            )
+
     def write(self, outfolder="./", outfilename="rabbit_input.hdf5", meta_data_dict={}):
+
+        self._zero_low_neff_systematics()
 
         if self.signals.intersection(self.bkgs):
             raise RuntimeError(
@@ -1652,6 +2438,42 @@ class TensorWriter:
                     ][name]
 
             ibin += nbinschan
+
+        # --- MC-stat cross-fit fold templates (two-half / k-fold de-biasing),
+        # present only if a process was added with a fold_axis. Folded processes
+        # store their k fold templates; the others store norm_full/k in every
+        # fold, identical across folds (MC-stat-exempt: they drop out of the
+        # de-bias). Dense mode: [k, nbinsfull, nproc]. Sparse mode: [k, nnz],
+        # values on the sparsity pattern of the sparse norm, assembled together
+        # with the sparse split-logk deltas once that pattern is in canonical
+        # order (_sparse_fold_values).
+        kfold = self._common_fold_k()
+        norm_folds = None
+        sumw2_folds = None
+        logk_folds_delta = None
+        mcstat_folded_syst_idx = None
+        if kfold is not None and not self.sparse:
+            norm_folds = np.zeros([kfold, nbinsfull, nproc], self.dtype)
+            # zero for processes without folds (exactly norm/k per fold)
+            sumw2_folds = np.zeros([kfold, nbinsfull, nproc], self.dtype)
+            ibin = 0
+            for chan, chan_info in self.channels.items():
+                nbinschan = self.nbinschan[chan]
+                for iproc, proc in enumerate(procs):
+                    if proc not in self.dict_norm[chan]:
+                        continue
+                    if proc in self.dict_norm_folds[chan]:
+                        norm_folds[:, ibin : ibin + nbinschan, iproc] = (
+                            self.dict_norm_folds[chan][proc]
+                        )
+                        sumw2_folds[:, ibin : ibin + nbinschan, iproc] = (
+                            self.dict_sumw2_folds[chan][proc]
+                        )
+                    else:
+                        norm_folds[:, ibin : ibin + nbinschan, iproc] = (
+                            self.dict_norm[chan][proc][None, :] / kfold
+                        )
+                ibin += nbinschan
 
         systs = self.get_systs()
         nsyst = len(systs)
@@ -1865,6 +2687,16 @@ class TensorWriter:
             norm_sparse_indices = norm_sparse_indices[norm_sort_indices]
             norm_sparse_values = norm_sparse_values[norm_sort_indices]
 
+            if kfold is not None:
+                (
+                    norm_folds,
+                    sumw2_folds,
+                    logk_folds_delta,
+                    mcstat_folded_syst_idx,
+                ) = self._sparse_fold_values(
+                    kfold, norm_sparse_indices, norm_sparse_values, procs, systs
+                )
+
             # now permute the indices of the first dimension of logk_sparse corresponding to the resorting of norm_sparse
 
             # compute the inverse permutation from the sorting of norm_sparse
@@ -1903,6 +2735,31 @@ class TensorWriter:
             if self.has_beta_variations:
                 beta_variations = np.zeros([nbinsfull, nbins, nproc], self.dtype)
 
+            # Split-logk fold tensor: built only when at least one systematic was
+            # added with a fold_axis. Same trailing shape as the full `logk`
+            # ([..., nsyst] symmetric or [..., 2, nsyst] asymmetric) with a leading
+            # fold axis. Folded systs get their per-fold logk; other (bin,proc,syst)
+            # entries replicate the full logk so they are identical across folds.
+            any_folded_syst = any(
+                len(self.dict_logkavg_folds[c].get(p, {}))
+                for c in self.channels
+                for p in self.dict_logkavg_folds[c]
+            )
+            logk_folds = None
+            if any_folded_syst:
+                # a variation shared across folds is replicated into each fold:
+                # unchanged for the multiplicative log_normal form; split evenly
+                # (1/k) for the additive normal form, so that the folds sum to
+                # the full variation just as the fold templates sum to the full
+                # nominal
+                shared_scale = 1.0 / kfold if self.systematic_type == "normal" else 1.0
+                if self.symmetric_tensor:
+                    logk_folds = np.zeros([kfold, nbinsfull, nproc, nsyst], self.dtype)
+                else:
+                    logk_folds = np.zeros(
+                        [kfold, nbinsfull, nproc, 2, nsyst], self.dtype
+                    )
+
             for chan in self.channels.keys():
                 nbinschan = self.nbinschan[chan]
                 dict_norm_chan = self.dict_norm[chan]
@@ -1917,9 +2774,43 @@ class TensorWriter:
 
                     dict_logkavg_proc = self.dict_logkavg[chan][proc]
                     dict_logkhalfdiff_proc = self.dict_logkhalfdiff[chan][proc]
+                    logkavg_folds_proc = (
+                        self.dict_logkavg_folds[chan].get(proc, {})
+                        if logk_folds is not None
+                        else {}
+                    )
+                    logkhalfdiff_folds_proc = (
+                        self.dict_logkhalfdiff_folds[chan].get(proc, {})
+                        if logk_folds is not None
+                        else {}
+                    )
                     for isyst, syst in enumerate(systs):
                         if syst not in dict_logkavg_proc.keys():
                             continue
+
+                        if logk_folds is not None:
+                            bs = slice(ibin, ibin + nbinschan)
+                            # per-fold avg (folded) or replicated full avg (shared)
+                            avg_f = (
+                                logkavg_folds_proc[syst]
+                                if syst in logkavg_folds_proc
+                                else shared_scale * dict_logkavg_proc[syst][None, :]
+                            )
+                            if self.symmetric_tensor:
+                                logk_folds[:, bs, iproc, isyst] = avg_f
+                            else:
+                                logk_folds[:, bs, iproc, 0, isyst] = avg_f
+                                # per-fold halfdiff (folded asymmetric) or replicated
+                                # full halfdiff (shared asymmetric); 0 if symmetric syst
+                                if syst in logkhalfdiff_folds_proc:
+                                    logk_folds[:, bs, iproc, 1, isyst] = (
+                                        logkhalfdiff_folds_proc[syst]
+                                    )
+                                elif syst in dict_logkhalfdiff_proc:
+                                    logk_folds[:, bs, iproc, 1, isyst] = (
+                                        shared_scale
+                                        * dict_logkhalfdiff_proc[syst][None, :]
+                                    )
 
                         if self.symmetric_tensor:
                             logk[ibin : ibin + nbinschan, iproc, isyst] = (
@@ -2104,6 +2995,35 @@ class TensorWriter:
             sumw2, f, "hsumw2", maxChunkBytes=self.chunkSize
         )
 
+        # MC-stat cross-fit fold templates, only written when at least one
+        # process was added with a fold_axis: [k, nbinsfull, nproc] in dense
+        # mode, [k, nnz] values on the sparse norm pattern in sparse mode; and
+        # their per-fold MC-stat variances in the same layout.
+        if norm_folds is not None:
+            nbytes += h5pyutils_write.writeFlatInChunks(
+                norm_folds, f, "hnorm_folds", maxChunkBytes=self.chunkSize
+            )
+            f.attrs["mcstat_fold_k"] = int(norm_folds.shape[0])
+            norm_folds = None
+            nbytes += h5pyutils_write.writeFlatInChunks(
+                sumw2_folds, f, "hsumw2_folds", maxChunkBytes=self.chunkSize
+            )
+            sumw2_folds = None
+
+        # SPARSE split-logk: per-fold logk delta [k, nnz, nfolded] for the
+        # folded systs + their global syst indices.
+        if logk_folds_delta is not None:
+            nbytes += h5pyutils_write.writeFlatInChunks(
+                logk_folds_delta, f, "hlogk_folds_delta", maxChunkBytes=self.chunkSize
+            )
+            nbytes += h5pyutils_write.writeFlatInChunks(
+                mcstat_folded_syst_idx,
+                f,
+                "hmcstat_folded_syst_idx",
+                maxChunkBytes=self.chunkSize,
+            )
+            logk_folds_delta = None
+
         if self.sparse:
             nbytes += h5pyutils_write.writeSparse(
                 norm_sparse_indices,
@@ -2135,6 +3055,12 @@ class TensorWriter:
             )
             logk = None
 
+            if logk_folds is not None:
+                nbytes += h5pyutils_write.writeFlatInChunks(
+                    logk_folds, f, "hlogk_folds", maxChunkBytes=self.chunkSize
+                )
+                logk_folds = None
+
             if self.has_beta_variations:
                 nbytes += h5pyutils_write.writeFlatInChunks(
                     beta_variations, f, "hbetavariations", maxChunkBytes=self.chunkSize
@@ -2148,6 +3074,10 @@ class TensorWriter:
             ext_group = f.create_group("external_terms")
             for term in self.external_terms:
                 term_group = ext_group.create_group(term["name"])
+                if term["name"] in self.mcstat_moment_variance:
+                    term_group.attrs["mcstat_variance"] = self.mcstat_moment_variance[
+                        term["name"]
+                    ]
                 params_ds = term_group.create_dataset(
                     "params",
                     [len(term["params"])],
@@ -2155,6 +3085,13 @@ class TensorWriter:
                     compression="gzip",
                 )
                 params_ds[...] = [str(p) for p in term["params"]]
+
+                # Optional Gaussian scalars. Written only when known, so that
+                # "absent" keeps meaning "derive it at load time if you can"
+                # and existing files stay readable unchanged.
+                for key in ("const", "lognorm"):
+                    if term.get(key) is not None:
+                        term_group.create_dataset(key, data=float(term[key]))
 
                 if term["grad_values"] is not None:
                     nbytes += h5pyutils_write.writeFlatInChunks(
@@ -2211,6 +3148,11 @@ class TensorWriter:
                         "hess_sparse",
                         maxChunkBytes=self.chunkSize,
                     )
+
+        # Write generic auxiliary array bundles (not used by the fit). See rabbit.auxiliary.
+        nbytes += auxiliary.write_auxiliary_group(
+            f, self.auxiliary, maxChunkBytes=self.chunkSize
+        )
 
         logger.info(f"Total raw bytes in arrays = {nbytes}")
 

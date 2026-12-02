@@ -136,10 +136,20 @@ rabbit_fit.py test_tensor.hdf5 -o results/fitresult.hdf5 -t 0 --doImpacts --glob
 Bin-by-bin statistical uncertainties on the templates are added by default and can be disabled at runtime using the `--noBinByBinStat` option. 
 The Barlow-Beeston method is used to add implicit nuisance parameters for each template bin.
 By default, the lite variant is used where one parameter is introduced per template bin, for the sum of all processes. 
+Its variance is fixed at the nominal process composition. With `--binByBinStatDynamic` it is instead recomputed from the current per-process yields, $V = \sum_p \sigma_p^2 (n_p/w_p)^2$, so that a process scaled by a POI or a systematic carries its own MC statistical uncertainty along with it (as in Combine). The constraint keeps its nominal width and the variance enters through how the parameter scales the yields; for `normal-multiplicative` this gives exactly the same profiled likelihood as `--binByBinStatMode full`. It requires per-process `sumw2` in the input and costs one `[nbins, nproc]` reduction per evaluation.
 The Barlow-Beeston-full method can be used by specifying `--binByBinStatMode full` which introduces implicit nuisance parameters for each process and each template bin.
 By default these nuisance parameters are multiplied to the expected events and follow a gamma distribution for the probability density.
 Gaussian uncertainties can also be used with `--binByBinStatType normal-additive` for an additive scaling or `--binByBinStatType normal-multiplicative` for a multiplicative scaling.
 In the case of `--binByBinStatMode full` and `--binByBinStatType gamma` no analytic solution is available and in each bin a 1D minimization is performed using Newton's method which can significantly increase the time required in the fit. 
+
+### Chi-square fits
+`--chisqFit` replaces the Poisson likelihood by a diagonal chi-square, $\sum_b (n_b - \nu_b)^2 / V_b$, and `--chisqVariance` chooses the variances $V_b$:
+- `data` (default): the data variances of the dataset fitted, i.e. those stored with the data (`TensorWriter.add_data` keeps the variances of a weighted histogram) or with a pseudodata set, or those of a toy; otherwise the data themselves (Poisson), and so the expected yields for the Asimov dataset.
+- `mc`: the MC statistical variance of the nominal templates, $\sum_p \mathrm{sumw2}_{b,p}$, for every dataset (data, Asimov, toys, pseudodata). It is a constant, like a data variance, not the variance of the templates at the fit point. As the bin-by-bin statistical uncertainties profile the same MC statistics, it requires `--noBinByBinStat` (and no `--mcStatDebias`).
+
+For normal toys, the fit uses the same per-bin variance as the draw. With `--chisqVariance data` and no stored data variances, this is the toy's mean before randomization (observed or expected, according to `--toysDataMode`). For Poisson toys, the default fit variance is the fluctuated count.
+
+`--covarianceFit` instead uses the full data covariance of the input.
 
 ### Mappings
 Perform mappings on the parameters and observables (the histogram bins in the (masked) channels). 
@@ -148,8 +158,8 @@ The first argument is the mapping name followed by arguments passed into the map
 Available mappings are:
  * `BaseMapping`: Compute histograms in all bins and all channels.
  * `Select`: To select histograms of a channel, and perform a selection of processes and bins, supporting rebinning.
- * `Project`: To project histograms to lower dimensions, respecting the covariance matrix across bins.
- * `Normalize`: To normalize histograms to their sum (and project them) e.g. to compute normalized differential cross sections.
+ * `Project`: To project histograms to lower dimensions, respecting the covariance matrix across bins. It is a `Select` where all axes of the channel that are not listed are summed, but the resulting axes follow the order in which they are requested.
+ * `Normalize`: Same as `Project` but the result is normalized to its integral e.g. to compute normalized differential cross sections.
  * `Ratio`: To compute the ratio between channels, processes, or histogram bins.
  * `Normratio`: To compute the ratio of normalized histograms.
 
@@ -179,12 +189,71 @@ Available Param models are:
 * `ABCD`: Data-driven background estimation with four regions; D is predicted as `C·A/B` times an MC correction factor (`npoi=0`, `npou=3·n_bins`). CLI: `--paramModel ABCD <process> <ch_A> [ax:val ...] <ch_B> [ax:val ...] <ch_C> [ax:val ...] <ch_D> [ax:val ...]`.
 * `SmoothABCD`: Like `ABCD` but one axis is parameterised with an exponential Chebyshev polynomial of configurable order (default `order=1`), reducing parameters from `3·n_bins` to `3·n_outer·(order+1)`. CLI: `--paramModel SmoothABCD <axis> [order:N] <process> <ch_A> ... <ch_D>`.
 * `ExtendedABCD`: 6-region ABCD with log-linear fake-rate extrapolation: `D = C·Ax·B² / (Bx·A²)` (`npoi=0`, `npou=5·n_bins`). CLI: `--paramModel ExtendedABCD <process> <ch_Ax> [ax:val ...] <ch_Bx> [ax:val ...] <ch_A> [ax:val ...] <ch_B> [ax:val ...] <ch_C> [ax:val ...] <ch_D> [ax:val ...]`.
-* `SmoothExtendedABCD`: Like `ExtendedABCD` but all five free-parameter regions are parameterised with an exponential Chebyshev polynomial along one smoothing axis (`npoi=0`, `npou=5·n_outer·(order+1)`). CLI: `--paramModel SmoothExtendedABCD <axis> [order:N] <process> <ch_Ax> [ax:val ...] <ch_Bx> [ax:val ...] <ch_A> [ax:val ...] <ch_B> [ax:val ...] <ch_C> [ax:val ...] <ch_D> [ax:val ...]`.
-* `ABCDIsoMT`, `ExtendedABCDIsoMT`, `SmoothABCDIsoMT`, `SmoothExtendedABCDIsoMT`: Convenience wrappers for the above models in the (mt × relIso) plane, smoothed along `pt`, that derive all region dicts from a single channel name. CLI: `--paramModel SmoothExtendedABCDIsoMT [params:file.hdf5 | order:N] <process> <channel>`.
+* `SmoothExtendedABCD`: Like `ExtendedABCD` but all five free-parameter regions are parameterised with an exponential Chebyshev polynomial along one smoothing axis (`npoi=0`, `npou=5·n_outer·(order+1)`). CLI: `--paramModel SmoothExtendedABCD <axis> [params:<src> | order:N] <process> <ch_Ax> [ax:val ...] <ch_Bx> [ax:val ...] <ch_A> [ax:val ...] <ch_B> [ax:val ...] <ch_C> [ax:val ...] <ch_D> [ax:val ...]`.
+* `ABCDIsoMT`, `ExtendedABCDIsoMT`, `SmoothABCDIsoMT`, `SmoothExtendedABCDIsoMT`: Convenience wrappers for the above models in the (mt × relIso) plane, smoothed along `pt`, that derive all region dicts from a single channel name. CLI: `--paramModel SmoothExtendedABCDIsoMT [params:<src> | order:N] <process> <channel>`.
+
+The smooth (extended) ABCD models can start the fit from pre-computed polynomial
+coefficients instead of from zero. `params:<src>` takes them either from an
+[auxiliary bundle](#auxiliary-data) of the input file (`params:aux:<name>`) or from a
+standalone file (`params:<file.hdf5>`, datasets `params` and `order`); it is mutually
+exclusive with `order:N`. With neither token, `SmoothExtendedABCDIsoMT` looks for the
+auxiliary bundle `initial_params_SmoothExtendedABCDIsoMT_<process>_<channel>` and uses
+it if the datacard carries one, so the tool that writes the datacard can ship starting
+values that are guaranteed to match its binning.
+
+### Auxiliary data
+
+`TensorWriter.add_auxiliary(name, {key: array | list[str]})` stores a named bundle of
+arbitrary arrays under a top-level `auxiliary` group. It is not used by the fit itself;
+it is a side channel for param models to carry pre-computed inputs that must stay
+consistent with the datacard. On the read side the bundles are available as
+`FitInputData.auxiliary[name]`.
 
 Custom Param models can be defined.
 They can be specified with the full path to the custom mapping e.g. `--paramModel custom_model.MyCustomModel`. 
 The path must be accessible from your `$PYTHONPATH` variable and an `__init__.py` file must be in the directory.
+
+## Asymptotic upper limits
+
+For a signal-strength parameter named `sig`, the following commands produce
+the five expected background-only quantiles, then the observed limit and its
+data-conditioned expected bands. A CLs threshold of 0.05 gives a 95% upper limit.
+
+```bash
+rabbit_limit.py input.hdf5 --asymptoticLimits sig -t -1 -o expected/
+rabbit_limit.py input.hdf5 --asymptoticLimits sig -t 0 --unblind sig -o observed/
+```
+
+The likelihood mode follows the bounded, one-sided asymptotic CLs construction
+used by [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/latest/part3/commonstatsmethods/#asymptotic-frequentist-limits).
+At each trial signal strength rabbit profiles the observed and background-only
+Asimov likelihoods. A downward fluctuation uses the likelihood at zero signal
+as its reference and the corresponding bounded-statistic tails.
+The limit driver uses linear signal-strength coordinates to allow negative
+unconditional estimates. The upper limit is bounded by the background hypothesis.
+With multiple tested parameters, the common Asimov dataset sets all of them
+to zero, and each limit profiles the other floating parameters.
+
+For observed limits, the background-only fit determines the nuisance values
+used to generate Asimov counts and Gaussian and bin-by-bin constraint centers.
+For expected-only runs, these come from the model defaults. A supplied
+chi-square data variance is retained for the Asimov measurement.
+`--modes gaussian` uses quadratic profiles with the observed and Asimov
+postfit standard errors. `--modes likelihood` uses numerical profiles.
+Both modes use asymptotic tail probabilities. MC-stat de-biased fits apply
+rabbit's curvature-to-sandwich variance correction separately for each dataset.
+
+To limit a scalar mapped yield, add e.g. `-m Project signal_masked` and name
+the parameter that defines the background hypothesis with `--asymptoticLimits`.
+The fit constrains the mapped yield directly, with bin-by-bin parameters
+evaluated at their analytically profiled values. The reported limit is in yield
+units and uses the background prediction of that mapping as its lower boundary.
+Observed mapped limits require unblinding all blinded parameters.
+
+The output file `limits.hdf5` contains `{mode}_asymptoticLimits_expected`
+with parameter, CLs threshold and background quantile axes (2.5%, 16%, 50%,
+84%, 97.5%). Runs on observed data or generated toys also write
+`{mode}_asymptoticLimits_observed` with the first two axes.
 
 ## Fit diagnostics
 
