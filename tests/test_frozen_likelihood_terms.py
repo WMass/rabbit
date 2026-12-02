@@ -1,6 +1,7 @@
 """Frozen coordinates in likelihood terms expressed in raw fit parameters."""
 
 import numpy as np
+import pytest
 
 from rabbit import fitter, inputdata
 from rabbit.param_models.helpers import load_model
@@ -34,16 +35,19 @@ def _check_freeze(fit, name):
     )
 
 
-def test_freeze_external_likelihood(tmp_path):
+@pytest.mark.parametrize("ndevices", [1, 2])
+def test_freeze_external_likelihood(tmp_path, ndevices):
     names = ["bkg", "shape"]
     writer = build_writer(
         make_grad_hist([2, 3], names), make_hess_hist([[1, 0.5], [0.5, 2]], names)
     )
     writer.write(outfolder=str(tmp_path), outfilename="external")
-    data = inputdata.FitInputData(str(tmp_path / "external.hdf5"))
+    data = inputdata.FitInputData(
+        str(tmp_path / "external.hdf5"), host_memory=ndevices > 1
+    )
     model = load_model("Mu", data, allowNegativeParam=True)
-    fit = fitter.Fitter(data, model, make_options())
-    fit.set_nobs(fit.expected_yield())
+    fit = fitter.make_fitter(data, model, make_options(nDevices=ndevices))
+    fit.set_nobs(data.data_obs)
     _check_freeze(fit, "bkg")
 
 
