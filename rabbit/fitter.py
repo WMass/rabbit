@@ -4671,14 +4671,15 @@ class Fitter:
         )
 
         if beta is not None:
-            if dense_beta or self.covarianceFit:
+            dense_beta = dense_beta or self.covarianceFit
+            if dense_beta:
                 with tf.GradientTape() as t2:
                     t2.watch([self.nobs, beta])
                     with tf.GradientTape() as t1:
                         t1.watch(beta)
                         val = self._nll_fixed_beta(beta)
                     score_beta = t1.gradient(val, beta)
-                terms["score_beta_n"] = t2.jacobian(score_beta, self.nobs)
+                score_beta_n = t2.jacobian(score_beta, self.nobs)
             else:
                 # the score of a bin's parameters depends on that bin's
                 # observation only: one forward pass gives each derivative
@@ -4689,7 +4690,18 @@ class Fitter:
                         t1.watch(beta)
                         val = self._nll_fixed_beta(beta)
                     score_beta = t1.gradient(val, beta)
-                terms["score_beta_n"] = acc.jvp(score_beta)
+                score_beta_n = acc.jvp(score_beta)
+            if self.bbstat.binByBinStatType == "gamma":
+                # With beta0 = 0 the constraint is linear in beta. A positive
+                # one-sided score at beta = 0 pins it to the lower bound under
+                # small data fluctuations, so it contributes no fitted direction.
+                pinned = (self.bbstat.beta0 == 0) & (beta == 0) & (score_beta > 0)
+                if dense_beta:
+                    pinned = pinned[..., None]
+                score_beta_n = tf.where(
+                    pinned, tf.zeros_like(score_beta_n), score_beta_n
+                )
+            terms["score_beta_n"] = score_beta_n
             with tf.GradientTape() as t2:
                 t2.watch(beta)
                 with tf.GradientTape() as t1:
@@ -4729,7 +4741,8 @@ class Fitter:
         are projected out per bin in closed form: the observation keeps the
         weight 1 / (1 + q) with q = var(n) sum_beta (d2L / dbeta dn)^2 /
         (d2L / dbeta2)_constraint, the share of the bin's information not taken
-        by them (q infinite for an unconstrained one, e.g. a gamma centre at 0).
+        by them (q infinite for an interior beta with zero constraint curvature).
+        A beta pinned to its lower bound contributes zero to q.
         With a data covariance they see all observations, and are projected out
         with the parameters (dense_beta).
         """

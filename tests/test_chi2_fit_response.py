@@ -267,8 +267,8 @@ def test_a_frozen_parameter_is_not_fitted():
 
 def test_a_gamma_centre_at_zero(tensors):
     """A frequentist toy can draw a bin-by-bin stat centre beta0 = 0, where the
-    gamma constraint is flat: its parameter takes the bin (the closed form's
-    limit), and nothing is NaN."""
+    gamma constraint has zero curvature. Here the profiled parameter is
+    positive and takes the bin in the fit-response projection."""
     f = fit(tensors["abcd"], CI_FITS["abcd"][1])
     beta0 = f.bbstat.beta0.numpy().copy()
     beta0[3] = 0.0
@@ -278,6 +278,43 @@ def test_a_gamma_centre_at_zero(tensors):
     chi2, ndf = postfit_chi2(f)
     assert np.isfinite(chi2)
     assert ndf == saturated(f)[1] - 1
+
+
+@pytest.mark.parametrize("mode", ["lite", "full"])
+def test_pinned_gamma_preserves_data_variance(tmp_path, mode):
+    """At zero centre, a fixed yield 10 and a signal with N=k=1 give
+    beta_hat = max(0, n/2 - 10). Near n=9 the prediction stays at 10,
+    so the residual 10-n has Poisson variance 10 even after profiling."""
+    axis = hist.axis.Regular(1, 0, 1, name="x")
+    data = hist.Hist(axis, storage=hist.storage.Double())
+    data.values()[...] = 9
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([axis], "ch0")
+    writer.add_data(data, "ch0")
+    for name, value, variance in [("sig", 1, 1), ("bkg", 10, 0)]:
+        h = hist.Hist(axis, storage=hist.storage.Weight())
+        h.values()[...] = value
+        h.variances()[...] = variance
+        writer.add_process(h, name, "ch0", signal=name == "sig")
+    writer.write(outfolder=str(tmp_path), outfilename="pinned")
+
+    indata = inputdata.FitInputData(str(tmp_path / "pinned.hdf5"))
+    options = make_options(
+        binByBinStatType="gamma", binByBinStatMode=mode, freezeParameters=["sig"]
+    )
+    f = fitter.Fitter(indata, load_models([["Mu"]], indata), options)
+    f.defaultassign()
+    f.set_nobs(indata.data_obs)
+    f.bbstat.set_beta0(tf.cast(f.bbstat.betamask, indata.dtype))
+    fun = mh.load_mapping("BaseMapping", indata).compute_flat
+    for dense in (False, True):
+        terms = f._fit_response_terms(fun, dense_beta=dense)
+        res, cov = f._fit_response_covariance(terms, dense_beta=dense)
+        np.testing.assert_allclose(res, [1.0])
+        np.testing.assert_allclose(cov, [[10.0]])
+        chi2, ndf = chi2_pseudo_inverse(res, cov)
+        assert ndf == 1
+        np.testing.assert_allclose(chi2, 0.1)
 
 
 def test_external_terms_fall_back_to_the_propagated_covariance(caplog):
