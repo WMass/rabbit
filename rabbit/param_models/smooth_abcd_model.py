@@ -87,7 +87,9 @@ class SmoothABCD(ParamModel):
                 templates. Default False.
         """
         if order < 0:
-            raise ValueError(f"SmoothABCD polynomial order must be nonnegative, got {order}")
+            raise ValueError(
+                f"SmoothABCD polynomial order must be nonnegative, got {order}"
+            )
 
         self.indata = indata
         self.order = order
@@ -131,9 +133,7 @@ class SmoothABCD(ParamModel):
             outer_axes = [a for a in remaining if a.name != smoothing_axis]
             outer_by_name = {a.name: a for a in outer_axes}
             if len(outer_by_name) != len(outer_axes):
-                raise ValueError(
-                    f"Region {region} has duplicate outer axis names"
-                )
+                raise ValueError(f"Region {region} has duplicate outer axis names")
 
             if region == "A":
                 smooth_ax_A = smooth_ax
@@ -317,7 +317,9 @@ class SmoothABCD(ParamModel):
         elif tokens and tokens[0].startswith("order:"):
             order = int(tokens.pop(0).split(":", 1)[1])
         if tokens and tokens[0].startswith(("order:", "params:")):
-            raise ValueError("SmoothABCD: specify either order:N or params:<src>, not both")
+            raise ValueError(
+                "SmoothABCD: specify either order:N or params:<src>, not both"
+            )
 
         yield_correction = False
         if tokens and tokens[0].startswith("yieldCorrection:"):
