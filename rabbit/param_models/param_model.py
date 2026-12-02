@@ -20,6 +20,17 @@ def compute_batched(model, params, full=False):
     return tfh.map_batch(lambda param: model.compute(param, full), (params,))
 
 
+def axes_in_channel_order(names, channel_axes):
+    """The channel axes named in `names`, in the channel's storage order.
+
+    A model enumerates its parameter names over these axes and reshapes the
+    same parameter slice onto the channel's axes, so both have to use one
+    order; the order the axes are listed on the command line is not it.
+    """
+    wanted = set(names)
+    return [a for a in channel_axes if a.name in wanted]
+
+
 class ParamModel:
 
     def __init__(self, indata, *args, **kwargs):
@@ -389,6 +400,65 @@ class Mu(ParamModel):
         return rnorm
 
 
+## CUSTOM FOR MULTIPLE SIGNAL PROCESSES SHARING 1 SIGNAL STRENGTH (ex. VBS WV)
+class SharedMu(ParamModel):
+    """
+    one unconstrained parameter 'r' multiplying ALL signal processes
+    (or only the processes given as a comma-separated argument), and ones otherwise
+
+        --paramModel SharedMu                 # every signal process shares r
+        --paramModel SharedMu procA,procB     # only these processes
+    """
+
+    @classmethod
+    def parse_args(cls, indata, *args, **kwargs):
+        if len(args) > 1:
+            raise ValueError(
+                f"SharedMu takes at most 1 argument (comma-separated processes), got {args}"
+            )
+        procs = args[0].split(",") if args else None
+        return cls(indata, procs, **kwargs)
+
+    def __init__(
+        self, indata, procs=None, expectSignal=None, allowNegativeParam=False, **kwargs
+    ):
+        self.indata = indata
+
+        if procs is None:
+            targets = np.asarray(self.indata.signals)
+        else:
+            targets = np.array(procs).astype("S")
+            missing = [p for p in targets if p not in self.indata.procs]
+            if missing:
+                raise ValueError(
+                    f"{missing} not found in processes {self.indata.procs}"
+                )
+        if len(targets) == 0:
+            raise ValueError("SharedMu: no processes to scale")
+
+        # 1 for the tied processes, 0 otherwise -- independent of process ordering
+        self.mask = tf.constant(
+            np.isin(self.indata.procs, targets).astype(np.float64),
+            dtype=self.indata.dtype,
+        )
+
+        self.npoi = 1
+        self.npou = 0
+        self.params = np.array(
+            [b"r"]
+        )  # bytes: set_param_default compares signal.encode()
+
+        self.allowNegativeParam = allowNegativeParam
+        self.is_linear = self.nparams == 0 or self.allowNegativeParam
+
+        self.set_param_default(expectSignal, allowNegativeParam)
+
+    def compute(self, param, full=False):
+        # r on the tied processes, 1 everywhere else
+        rnorm = 1.0 + (param[0] - 1.0) * self.mask
+        return tf.reshape(rnorm, [1, -1])
+
+
 class Mixture(ParamModel):
     """
     Based on unconstrained parameters x_i
@@ -664,7 +734,7 @@ class AxisNormModel(ParamModel):
                     f"Available: {list(axis_by_name.keys())}"
                 )
         self.requested_axis_names = set(requested_names)
-        self.requested_axes = [axis_by_name[n] for n in requested_names]
+        self.requested_axes = axes_in_channel_order(requested_names, axes)
 
         if proc_spec == "all":
             target_encoded = list(indata.procs)
@@ -849,7 +919,7 @@ class AxisExpModel(ParamModel):
                     f"Axis '{name}' appears in both shape_axis and cell_axes."
                 )
         self.cell_axis_names = set(cell_names)
-        self.cell_axes = [axis_by_name[n] for n in cell_names]
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
         self.shape_axis = shape_axis
 
         # Slope axes: subset of cell axes; default = all cell axes (per-cell slopes)
@@ -864,7 +934,7 @@ class AxisExpModel(ParamModel):
                     f"Slope axes must be a subset of cell axes."
                 )
         self.slope_axis_names = set(slope_names)
-        self.slope_axes = [axis_by_name[n] for n in slope_names]
+        self.slope_axes = axes_in_channel_order(slope_names, channel_axes)
         slope_shape = [a.size for a in self.slope_axes]
         self.n_slope_groups = int(np.prod(slope_shape))
 
@@ -960,6 +1030,282 @@ class AxisExpModel(ParamModel):
         return tf.concat(rnorms, axis=0)
 
 
+class AxisExpPolyModel(ParamModel):
+    """
+    Per-(process, cell) exponential-polynomial background param model, general
+    order.
+
+        rnorm = exp(lnAmpl_c + sum_{k=1..N} c_k,g_k * P_k(t))
+
+    with t the shape-axis bin centre mapped affinely onto [-1, 1] by the axis
+    edges, and P_k a polynomial of degree k orthonormalised on the bin centres
+    (modified Gram-Schmidt): zero mean over the bins, orthogonal to the lower
+    orders, unit rms.  N = 1 is an exponential slope, N = 2 adds curvature.
+
+    **Orthogonality to the constant.**  lnAmpl is a free constant per cell, so a
+    shape term with a nonzero mean over the bins shares a direction with it.  An
+    uncentred curvature term (u^2, with u centred on the axis) has 56% of its
+    variance along the constant, and made a B+ -> J/psi K+ data fit stall.
+    Legendre polynomials on the bin centres already remove nearly all of that
+    (<P_2, 1> ~ 1e-2); Gram-Schmidt on the grid removes it exactly, for any
+    binning.  It does not decorrelate the fit beyond that: the Poisson Hessian
+    weights the bins by the expected yield, so for a steeply falling background
+    the orders stay correlated with lnAmpl and with each other.
+
+    **Relation to AxisExpModel.**  For N = 1 the functions are the same but the
+    parameters are not.  AxisExpModel uses x = (c - c_first) / (c_last - c_first)
+    on the bin centres c; here P_1 = (c - cbar) / s, with cbar and s the mean and
+    rms spread of the centres.  AxisExpModel's (lnAmpl, slope) are
+    (lnAmpl + c_1 (c_first - cbar) / s, c_1 (c_last - c_first) / s).
+
+    Grouping: lnAmpl over cell_axes, and each polynomial order over its own
+    subset of the cell axes.  Fewer groupings than the order means the remaining
+    orders reuse the last one.  A coarser grouping for shape than for amplitude
+    is the normal case: every cell needs its own rate, but a shape that is a
+    property of the background's kinematics is shared, and sharing it is what
+    keeps the parameter count from tracking the cell count.
+
+    All parameters are model nuisances (POUs), so they are not blinded, and
+    unconstrained reals -- exp() of anything real is positive, so there is no
+    boundary, no softplus, and no coefficient-positivity degeneracy.  All zeros
+    is a flat unit background.  Every order nests the one below it at zero;
+    going from order k - 1 to k adds one parameter per process and per group of
+    the order-k grouping, so the chi-square difference between adjacent orders
+    has that many degrees of freedom (one only for a single process and an
+    order-k coefficient shared by all cells).
+
+    Usage::
+
+        --paramModel AxisExpPolyModel <channel> <proc_spec> <shape_axis> \\
+            <cell_axes> <order> [<axes_for_order_1>[ <axes_for_order_2> ...]]
+    """
+
+    @classmethod
+    def parse_args(cls, indata, *args, **kwargs):
+        if len(args) < 5:
+            raise ValueError(
+                f"AxisExpPolyModel requires at least 5 positional arguments "
+                f"(channel, proc_spec, shape_axis, cell_axes, order) but got "
+                f"{len(args)}: {args}"
+            )
+        channel, proc_spec, shape_axis, cell_axes_csv, order = args[:5]
+        return cls(
+            indata,
+            channel,
+            proc_spec,
+            shape_axis,
+            cell_axes_csv,
+            int(order),
+            order_axes_csv=list(args[5:]) or None,
+            **kwargs,
+        )
+
+    def __init__(
+        self,
+        indata,
+        channel,
+        proc_spec,
+        shape_axis,
+        cell_axes_csv,
+        order,
+        order_axes_csv=None,
+        expectSignal=None,
+        allowNegativeParam=False,
+        **kwargs,
+    ):
+        self.indata = indata
+        if expectSignal is not None:
+            raise ValueError(
+                "AxisExpPolyModel does not support expectSignal; its parameters "
+                "start at zero, a flat unit background."
+            )
+        if order < 1:
+            raise ValueError(f"AxisExpPolyModel order must be >= 1, got {order}")
+        self.order = int(order)
+
+        if channel not in indata.channel_info:
+            raise ValueError(
+                f"Channel '{channel}' not found in tensor. "
+                f"Available: {list(indata.channel_info.keys())}"
+            )
+        self.channel = channel
+        channel_axes = indata.channel_info[channel]["axes"]
+        axis_by_name = {a.name: a for a in channel_axes}
+
+        if shape_axis not in axis_by_name:
+            raise ValueError(
+                f"Shape axis '{shape_axis}' not found in channel '{channel}'. "
+                f"Available: {list(axis_by_name.keys())}"
+            )
+
+        cell_names = [n.strip() for n in cell_axes_csv.split(",")]
+        for name in cell_names:
+            if name not in axis_by_name:
+                raise ValueError(
+                    f"Cell axis '{name}' not found in channel '{channel}'. "
+                    f"Available: {list(axis_by_name.keys())}"
+                )
+            if name == shape_axis:
+                raise ValueError(
+                    f"Axis '{name}' appears in both shape_axis and cell_axes."
+                )
+        self.cell_axis_names = set(cell_names)
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
+        self.shape_axis = shape_axis
+
+        if order_axes_csv is None:
+            order_axes_csv = [cell_axes_csv]
+        groupings = []
+        for k in range(self.order):
+            csv = order_axes_csv[min(k, len(order_axes_csv) - 1)]
+            names = [n.strip() for n in csv.split(",")]
+            bad = [n for n in names if n not in self.cell_axis_names]
+            if bad:
+                raise ValueError(
+                    f"Order-{k+1} axes {bad} are not in cell_axes "
+                    f"'{cell_axes_csv}'. They must be a subset of cell_axes."
+                )
+            groupings.append(names)
+        self.order_axis_names = [set(g) for g in groupings]
+        self.order_axes = [axes_in_channel_order(g, channel_axes) for g in groupings]
+        self.n_order_groups = [
+            int(np.prod([a.size for a in axes])) for axes in self.order_axes
+        ]
+
+        if proc_spec == "all":
+            target_encoded = list(indata.procs)
+        else:
+            target_encoded = []
+            for name in [p.strip() for p in proc_spec.split(",")]:
+                encoded = name.encode() if isinstance(name, str) else name
+                if encoded not in indata.procs:
+                    raise ValueError(
+                        f"Process '{name}' not found in tensor. "
+                        f"Available: {[p.decode() if isinstance(p, bytes) else p for p in indata.procs]}"
+                    )
+                target_encoded.append(encoded)
+        if len(set(target_encoded)) != len(target_encoded):
+            raise ValueError(f"Process listed more than once in '{proc_spec}'.")
+        self.proc_idxs = [
+            int(np.where(indata.procs == p)[0][0]) for p in target_encoded
+        ]
+
+        cell_shape = [a.size for a in self.cell_axes]
+        self.n_cell = int(np.prod(cell_shape))
+        self.stride = self.n_cell + sum(self.n_order_groups)
+        self.npou = len(self.proc_idxs) * self.stride
+
+        names = []
+        for proc_encoded in target_encoded:
+            proc_name = (
+                proc_encoded.decode()
+                if isinstance(proc_encoded, bytes)
+                else str(proc_encoded)
+            )
+            for idxs in itertools.product(*[range(s) for s in cell_shape]):
+                label = "_".join(f"{a.name}{i}" for a, i in zip(self.cell_axes, idxs))
+                names.append(f"lnAmpl_{proc_name}_{label}".encode())
+            for k in range(self.order):
+                axes = self.order_axes[k]
+                shp = [a.size for a in axes]
+                for idxs in itertools.product(*[range(s) for s in shp]):
+                    label = "_".join(f"{a.name}{i}" for a, i in zip(axes, idxs))
+                    names.append(f"poly{k+1}_{proc_name}_{label}".encode())
+        self.params = np.array(names)
+
+        centers = np.asarray(axis_by_name[shape_axis].centers, dtype=np.float64)
+        edges = np.asarray(axis_by_name[shape_axis].edges, dtype=np.float64)
+        lo, hi = float(edges[0]), float(edges[-1])
+        if not hi > lo:
+            raise ValueError(
+                f"Shape axis '{shape_axis}' has zero width: edges {lo} to {hi}."
+            )
+        t = 2.0 * (centers - lo) / (hi - lo) - 1.0
+
+        basis = []
+        for k in range(1, self.order + 1):
+            v = t.astype(np.float64) ** k
+            v = v - v.mean()
+            for u in basis:
+                v = v - (v @ u) / (u @ u) * u
+            nrm = float(np.sqrt(np.mean(v * v)))
+            if nrm < 1e-12:
+                raise ValueError(
+                    f"Order {k} is degenerate on this shape axis "
+                    f"({len(centers)} bins): the basis collapsed. Lower the order."
+                )
+            basis.append(v / nrm)
+        self.p_k = [tf.constant(v, dtype=indata.dtype) for v in basis]
+
+        self.basis_max_overlap = max(
+            [abs(float(v.mean())) for v in basis]
+            + [
+                abs(float(basis[i] @ basis[j]) / len(t))
+                for i in range(len(basis))
+                for j in range(i + 1, len(basis))
+            ]
+            or [0.0]
+        )
+
+        full_shape = [a.size for a in channel_axes]
+        self.full_shape = full_shape
+        self.cell_reshape = [
+            a.size if a.name in self.cell_axis_names else 1 for a in channel_axes
+        ]
+        self.order_reshape = [
+            [a.size if a.name in self.order_axis_names[k] else 1 for a in channel_axes]
+            for k in range(self.order)
+        ]
+        self.shape_reshape = [
+            a.size if a.name == shape_axis else 1 for a in channel_axes
+        ]
+
+        # Background-shape parameters are not results: declared as model
+        # nuisances (POUs) they are never blinded or squared. allowNegativeParam
+        # only governs POIs, and a POU-only model does not vote on it in a
+        # CompositeParamModel.
+        self.npoi = 0
+        self.allowNegativeParam = True
+        self.is_linear = False
+        self.xparamdefault = tf.zeros([self.npou], dtype=indata.dtype)
+
+    def compute(self, param, full=False):
+        p_reshaped = [
+            tf.reshape(self.p_k[k], self.shape_reshape) for k in range(self.order)
+        ]
+        rnorms = []
+        for key, v in self.indata.channel_info.items():
+            if v["masked"] and not full:
+                continue
+            nbins_channel = int(np.prod([a.size for a in v["axes"]]))
+            irnorm = tf.ones(
+                [nbins_channel, self.indata.nproc], dtype=self.indata.dtype
+            )
+            if key == self.channel:
+                for i, proc_idx in enumerate(self.proc_idxs):
+                    off = i * self.stride
+                    a = tf.reshape(param[off : off + self.n_cell], self.cell_reshape)
+                    expo = a
+                    pos = off + self.n_cell
+                    for k in range(self.order):
+                        n = self.n_order_groups[k]
+                        ck = tf.reshape(param[pos : pos + n], self.order_reshape[k])
+                        expo = expo + ck * p_reshaped[k]
+                        pos += n
+                    scaling = tf.reshape(
+                        tf.broadcast_to(tf.exp(expo), self.full_shape), [-1, 1]
+                    )
+                    # select the column rather than adding (scaling - 1) * one-hot,
+                    # which rounds a tiny scaling to 0 and puts inf * 0 = NaN
+                    # into the other processes when exp() overflows
+                    is_proc = tf.reshape(
+                        tf.range(self.indata.nproc) == proc_idx, [1, -1]
+                    )
+                    irnorm = tf.where(is_proc, scaling, irnorm)
+            rnorms.append(irnorm)
+        return tf.concat(rnorms, axis=0)
+
+
 class AxisBernsteinModel(ParamModel):
     """
     Per-(process, cell) first-order Bernstein background param model.
@@ -1036,7 +1382,7 @@ class AxisBernsteinModel(ParamModel):
                     f"Axis '{name}' appears in both shape_axis and cell_axes."
                 )
         self.cell_axis_names = set(cell_names)
-        self.cell_axes = [axis_by_name[n] for n in cell_names]
+        self.cell_axes = axes_in_channel_order(cell_names, channel_axes)
         self.shape_axis = shape_axis
 
         if proc_spec == "all":

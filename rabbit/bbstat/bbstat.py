@@ -8,7 +8,11 @@ package docstring in :mod:`rabbit.bbstat` for the high-level layout.
 import tensorflow as tf
 from wums import logging
 
-from rabbit.bbstat.formulas import solve_quad_eq
+from rabbit.bbstat.formulas import (
+    gamma_full_beta,
+    gamma_full_threshold_profile,
+    solve_quad_eq,
+)
 
 logger = logging.child_logger(__name__)
 
@@ -167,6 +171,16 @@ class BinByBinStat:
                     self.varbeta = self.indata.sumw2
                     self.sumw = self.indata.sumw
 
+            # sqrt(varbeta), computed once, outside the likelihood. This only
+            # matters under XLA: with jit_compile=True, tf.vectorized_map
+            # wraps its loop in a nested tf.function whose gradient is built
+            # for all of its inputs, captured constants included, so a sqrt
+            # of varbeta in the likelihood is differentiated. Its derivative
+            # is infinite where varbeta == 0 (a process without MC-stat
+            # uncertainty in a bin), and the Hessians come out NaN. The
+            # batched functions are not XLA-compiled; #216 describes native
+            # batching, which would let them be.
+            self.sbeta = tf.math.sqrt(self.varbeta)
             self.betamask = (self.varbeta == 0.0) | (self.sumw == 0.0)
             if self.minBBKstat > 0.0:
                 # Mask (bin, process) entries with effective MC stats below
@@ -204,7 +218,7 @@ class BinByBinStat:
                 # precompute decomposition of composite matrix to speed up
                 # calculation of profiled beta values
                 if covarianceFit:
-                    sbeta = tf.math.sqrt(self.varbeta[: self.indata.nbins])
+                    sbeta = self.sbeta[: self.indata.nbins]
 
                     # with --binByBinStatDynamic sbeta changes with the
                     # yields, so the composite matrix is solved per evaluation
@@ -287,8 +301,23 @@ class BinByBinStat:
 
     # --- toy randomization -------------------------------------------------
 
+    def _keep_masked(self, values, kept):
+        """``values`` with the masked entries set to ``kept``, for the toys.
+
+        In the multiplicative types a masked entry (betamask: sumw2 == 0 or
+        sumw == 0, or below --minBBKstat) has no constraint and its β scales
+        nothing; its kstat is a placeholder 1. normal-additive does not use
+        betamask: there an entry with sumw == 0 but sumw2 > 0 shifts its bin,
+        and one with sumw2 == 0 shifts nothing whatever its β.
+        """
+        if self.binByBinStatType == "normal-additive":
+            return values
+        return tf.where(self.betamask, kept, values)
+
     def randomize_bayes(self):
         """Bayesian toy: randomize the *value* of β around β0.
+
+        Masked entries keep β = β0 (see :meth:`_keep_masked`).
 
         FIXME: only valid for β0 = β = 1 in the gamma case (which should
         always hold when throwing toys).
@@ -307,20 +336,19 @@ class BinByBinStat:
                 / self.kstat
             )
             betagen = tf.where(self.kstat == 0.0, 0.0, betagen)
-            self.beta.assign(betagen)
+            self.beta.assign(self._keep_masked(betagen, self.beta0))
         else:
             if self.binByBinStatType == "normal-multiplicative":
                 stddev_beta0 = tf.sqrt(self.varbeta)
             elif self.binByBinStatType == "normal-additive":
                 stddev_beta0 = tf.ones_like(self.beta0)
-            self.beta.assign(
-                tf.random.normal(
-                    shape=[],
-                    mean=self.beta0,
-                    stddev=stddev_beta0,
-                    dtype=self.beta.dtype,
-                )
+            betagen = tf.random.normal(
+                shape=[],
+                mean=self.beta0,
+                stddev=stddev_beta0,
+                dtype=self.beta.dtype,
             )
+            self.beta.assign(self._keep_masked(betagen, self.beta0))
 
     def randomize_postfit(self):
         """Postfit toy: randomize β around β0 using a normal with stddev
@@ -350,6 +378,10 @@ class BinByBinStat:
     def randomize_frequentist(self):
         """Frequentist toy: randomize the *constraint minimum* β0 around β.
 
+        Masked entries keep the default β0 (see :meth:`_keep_masked`): their
+        kstat is a placeholder, and full mode's profile counts a masked
+        process's yield as β0 · norm while the prediction keeps norm.
+
         FIXME: only valid for β0 = β = 1 in the gamma case.
         """
         if not self.enabled:
@@ -369,20 +401,19 @@ class BinByBinStat:
                 tf.constant(0.0, dtype=self.kstat.dtype),
                 beta0gen,
             )
-            self.set_beta0(beta0gen)
+            self.set_beta0(self._keep_masked(beta0gen, self.default_beta0()))
         else:
             if self.binByBinStatType == "normal-multiplicative":
                 stddev_beta = tf.sqrt(self.varbeta)
             elif self.binByBinStatType == "normal-additive":
                 stddev_beta = tf.ones_like(self.beta)
-            self.set_beta0(
-                tf.random.normal(
-                    shape=[],
-                    mean=self.beta,
-                    stddev=stddev_beta,
-                    dtype=self.beta.dtype,
-                )
+            beta0gen = tf.random.normal(
+                shape=[],
+                mean=self.beta,
+                stddev=stddev_beta,
+                dtype=self.beta.dtype,
             )
+            self.set_beta0(self._keep_masked(beta0gen, self.default_beta0()))
 
     # --- constraint NLL term -----------------------------------------------
 
@@ -498,13 +529,12 @@ class BinByBinStat:
         """
         nrows = norm.shape[0]
         var = self._dynamic_variance(norm)
-        varbeta = self.varbeta[:nrows]
         kstat = self.kstat[:nrows]
         betamask = self.betamask[:nrows]
 
         var_ok = var > 0.0
         var_safe = tf.where(var_ok, var, tf.ones_like(var))
-        sbeta = tf.where(var_ok, tf.sqrt(var_safe), tf.sqrt(varbeta))
+        sbeta = tf.where(var_ok, tf.sqrt(var_safe), self.sbeta[:nrows])
 
         if self.proc_zero_var_mask is not None:
             zv_mask = self.proc_zero_var_mask[:nrows]
@@ -615,7 +645,7 @@ class BinByBinStat:
                 sbeta_profile = sbeta_dyn[: self.indata.nbins]
                 varbeta = tf.square(sbeta_profile)
             else:
-                sbeta_profile = tf.math.sqrt(varbeta)
+                sbeta_profile = self.sbeta[: self.indata.nbins]
 
             if self.chisqFit:
                 if self.binByBinStatType == "gamma":
@@ -662,6 +692,20 @@ class BinByBinStat:
                         )
                         threshold = nobs - varnobs * min_f
 
+                        # zero centres can put the minimum on the threshold,
+                        # which the Newton solve does not reach
+                        on_threshold, beta_threshold, newton_beta0 = (
+                            gamma_full_threshold_profile(
+                                kstat,
+                                beta0,
+                                norm_profile,
+                                betamask,
+                                zero_norm,
+                                f_thresh,
+                                threshold,
+                            )
+                        )
+
                         # solving nbeta numerically using newtons method
                         def fnll_nbeta(u, t):
                             x = t["threshold"] + tf.exp(u)
@@ -670,7 +714,7 @@ class BinByBinStat:
                                 + ((x - t["nobs"]) / t["varnobs"])[..., None]
                                 * t["norm_profile"]
                             )
-                            beta = t["kstat"] * t["beta0"] / den
+                            beta = gamma_full_beta(t["kstat"], t["beta0"], den)
                             beta = tf.where(betamask, t["beta0"], beta)
                             betasafe = tf.where(
                                 t["beta0"] == 0.0,
@@ -696,7 +740,7 @@ class BinByBinStat:
                             inputs=dict(
                                 threshold=threshold,
                                 kstat=kstat,
-                                beta0=beta0,
+                                beta0=newton_beta0,
                                 logbeta0=logbeta0,
                                 norm_profile=norm_profile,
                                 nobs=nobs,
@@ -704,6 +748,7 @@ class BinByBinStat:
                             ),
                             chisq_fit=True,
                         )
+                        beta = tf.where(on_threshold[:, None], beta_threshold, beta)
 
                     beta = tf.where(betamask, beta0, beta)
                 elif self.binByBinStatType == "normal-multiplicative":
@@ -873,22 +918,36 @@ class BinByBinStat:
                         norm_thresh = tf.where(
                             zero_norm, tf.ones_like(norm_profile), norm_profile
                         )
-                        f_thresh = tf.where(
+                        ratio = tf.where(
                             zero_norm,
                             tf.fill(
                                 tf.shape(kstat),
                                 tf.cast(float("inf"), kstat.dtype),
                             ),
-                            1.0 + kstat / norm_thresh,
+                            kstat / norm_thresh,
                         )
-                        threshold = nobs / tf.reduce_min(f_thresh, axis=1)
+                        threshold = nobs / tf.reduce_min(1.0 + ratio, axis=1)
+
+                        # zero centres can put the minimum on the threshold,
+                        # which the Newton solve does not reach
+                        on_threshold, beta_threshold, newton_beta0 = (
+                            gamma_full_threshold_profile(
+                                kstat,
+                                beta0,
+                                norm_profile,
+                                betamask,
+                                zero_norm,
+                                ratio,
+                                threshold,
+                            )
+                        )
 
                         def fnll_nbeta(u, t):
                             x = t["threshold"] + tf.exp(u)
                             den = (1 - t["nobs"] / x)[..., None] * t[
                                 "norm_profile"
                             ] + t["kstat"]
-                            beta = t["kstat"] * t["beta0"] / den
+                            beta = gamma_full_beta(t["kstat"], t["beta0"], den)
                             beta = tf.where(betamask, t["beta0"], beta)
                             betasafe = tf.where(
                                 t["beta0"] == 0.0,
@@ -920,7 +979,7 @@ class BinByBinStat:
                             inputs=dict(
                                 threshold=threshold,
                                 kstat=kstat,
-                                beta0=beta0,
+                                beta0=newton_beta0,
                                 logbeta0=logbeta0,
                                 norm_profile=norm_profile,
                                 nobs=nobs,
@@ -928,6 +987,7 @@ class BinByBinStat:
                             ),
                             chisq_fit=False,
                         )
+                        beta = tf.where(on_threshold[:, None], beta_threshold, beta)
 
                     beta = tf.where(betamask, beta0, beta)
                 elif self.binByBinStatType == "normal-multiplicative":
@@ -1039,7 +1099,7 @@ class BinByBinStat:
             if self.dynamic:
                 sbeta = sbeta_dyn
             else:
-                sbeta = tf.math.sqrt(self.varbeta[: nexp.shape[0]])
+                sbeta = self.sbeta[: nexp.shape[0]]
             if self.binByBinStatMode == "full":
                 norm = norm + sbeta * betasel
                 nexp = tf.reduce_sum(norm, -1)
@@ -1142,11 +1202,7 @@ class BinByBinStat:
         x = inputs["threshold"] + tf.exp(u_diff)
         if chisq_fit:
             varnobs = inputs["varnobs"]
-            beta = (
-                kstat
-                * beta0
-                / (kstat + ((x - nobs) / varnobs)[..., None] * norm_profile)
-            )
+            den = kstat + ((x - nobs) / varnobs)[..., None] * norm_profile
         else:
-            beta = kstat * beta0 / ((1 - nobs / x)[..., None] * norm_profile + kstat)
-        return beta
+            den = (1 - nobs / x)[..., None] * norm_profile + kstat
+        return gamma_full_beta(kstat, beta0, den)

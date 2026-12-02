@@ -47,6 +47,10 @@ def _compute_global_impacts_beta0_jvp(
     e.g. --binByBinStatMode full. With many columns and few beta parameters (impacts
     on many observable bins in lite mode) the backward mode is as fast and uses less
     memory.
+
+    The pass under the ForwardAccumulator calls 'compute_yields_with_beta_fn' with
+    forward_mode=True: a sparse tensor's CSR matmul cannot be differentiated in
+    forward mode (see Fitter._compute_yields_noBBB_batched).
     """
     with tf.GradientTape() as t2:
         t2.watch(ubeta)
@@ -74,7 +78,7 @@ def _compute_global_impacts_beta0_jvp(
         def _tangents(tangent_vector):
             with tf.autodiff.ForwardAccumulator(x, tangent_vector) as acc:
                 *_, beta = compute_yields_with_beta_fn(
-                    profile=True, compute_norm=False, full=False
+                    profile=True, compute_norm=False, full=False, forward_mode=True
                 )
             return acc.jvp(beta)
 
@@ -198,6 +202,21 @@ def _compute_global_impacts_x0(x, compute_lc_fn, cov_dexpdx):
     # sc is the cholesky decomposition of d2lcdx2
     sc = tf.linalg.LinearOperatorDiag(tf.sqrt(d2lcdx2_diag), is_self_adjoint=True)
     return sc @ cov_dexpdx
+
+
+def _data_stat_impacts(var_nobs):
+    """Data stat impacts from the remainder var_total - var_x0 - var_beta0.
+
+    The remainder is the data term's share of the curvature, which is not
+    positive semi-definite in general: where the postfit residuals are large
+    and the prediction is not linear in the parameters, the residual-weighted
+    curvature of the prediction can make it negative. Bin-by-bin stat
+    constraint centres beta0 far below 1 (which frequentist toys draw at low
+    kstat, down to 0) pull the fit enough for it in lite mode. The square root
+    of a negative remainder is reported as 0 rather than NaN; the groups then
+    add up to more than the total.
+    """
+    return tf.sqrt(tf.nn.relu(var_nobs))
 
 
 def _grouped_columns(impacts_x0_sq, group_idxs):
@@ -338,7 +357,7 @@ def global_impacts_parms(
         nmodel_params,
         param_groupidxs,
         impacts_x0_sq,
-        tf.sqrt(var_nobs),
+        _data_stat_impacts(var_nobs),
         impacts_beta0_total,
         impacts_beta0_process,
     )
@@ -451,7 +470,7 @@ def global_impacts_obs(
         nmodel_params,
         param_groupidxs,
         impacts_x0_sq,
-        tf.sqrt(var_nobs),
+        _data_stat_impacts(var_nobs),
         impacts_beta0_total,
         impacts_beta0_process,
     )
