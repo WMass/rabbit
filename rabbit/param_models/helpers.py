@@ -4,9 +4,11 @@ from rabbit import common
 baseline_models = {
     "Ones": "param_model",
     "Mu": "param_model",
+    "SharedMu": "param_model",
     "Mixture": "param_model",
     "AxisNormModel": "param_model",
     "AxisExpModel": "param_model",
+    "AxisExpPolyModel": "param_model",
     "AxisBernsteinModel": "param_model",
     "ABCD": "abcd_model",
     "ExtendedABCD": "extended_abcd_model",
