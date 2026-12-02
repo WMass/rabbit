@@ -21,7 +21,7 @@ import pytest
 import tensorflow as tf
 
 from rabbit import fitter, inputdata, tensorwriter
-from rabbit.fitter import chi2_pseudo_inverse
+from rabbit.chi2 import chi2_pseudo_inverse
 from rabbit.mappings import helpers as mh
 from rabbit.mappings import mapping as mp
 from rabbit.param_models.helpers import load_models

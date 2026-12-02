@@ -3,7 +3,7 @@
 Bins that obey an exact linear relation (two projections of one channel, ABCD
 regions) give a singular residual covariance. A solve then failed or not
 depending on rounding; the chi2 is now taken over the rank of the covariance
-(fitter.chi2_pseudo_inverse, more in tests/test_chi2_rank.py). Duplicating a
+(rabbit.chi2.chi2_pseudo_inverse, more in tests/test_chi2_rank.py). Duplicating a
 projection makes the covariance singular for any rounding.
 """
 
@@ -15,6 +15,7 @@ import pytest
 import tensorflow as tf
 
 from rabbit import fitter, inputdata, tensorwriter
+from rabbit.chi2 import chi2_pseudo_inverse
 from rabbit.mappings import helpers as mh
 from rabbit.mappings import mapping as mp
 from rabbit.param_models.helpers import load_model
@@ -86,9 +87,9 @@ def test_duplicated_projection_counts_once(postfit):
 def test_a_singular_but_not_a_non_finite_covariance():
     """An exactly singular covariance is handled, a NaN one refused."""
     res = np.ones(2)
-    chi2, ndf = fitter.chi2_pseudo_inverse(res, np.ones([2, 2]))
+    chi2, ndf = chi2_pseudo_inverse(res, np.ones([2, 2]))
     np.testing.assert_allclose(chi2, 1.0)  # [1, 1] pinv([[1, 1], [1, 1]]) [1, 1]
     assert ndf == 1
     nan = np.array([[1.0, np.nan], [np.nan, 1.0]])
     with pytest.raises(ValueError, match="covariance is not finite"):
-        fitter.chi2_pseudo_inverse(res, nan)
+        chi2_pseudo_inverse(res, nan)

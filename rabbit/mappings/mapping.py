@@ -21,7 +21,7 @@ class Mapping:
     # Exact linear identities the outputs obey, e.g. 1 for a distribution
     # normalized to its integral. The ndf of their chi2 is the rank of the
     # residual covariance, which finds them: this count only cross-checks it
-    # (rabbit.fitter.chi2_pseudo_inverse, a debug message).
+    # (rabbit.chi2.chi2_pseudo_inverse, a debug message).
     ndf_reduction = 0
 
     def __init__(self, indata, key):
