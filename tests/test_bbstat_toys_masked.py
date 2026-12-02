@@ -53,9 +53,7 @@ def _bbstat(stat_type, mode, sumw=SUMW, sumw2=SUMW2, min_kstat=0.0):
 
 # Masked by sumw2 == 0 (full: the flat process; lite: bins 1 and 4 without
 # any MC stat uncertainty) or by --minBBKstat (full: sig where its kstat is
-# 50; lite: the bins whose merged kstat is below 300). normal-multiplicative
-# toys draw with the width sqrt(varbeta), 0 where sumw2 == 0, so only entries
-# masked by --minBBKstat moved there.
+# 50; lite: the bins whose merged kstat is below 300).
 MASKINGS = {
     ("full", "sumw2"): dict(),
     ("full", "minBBKstat"): dict(min_kstat=60.0),
@@ -76,6 +74,7 @@ def test_masked_entries_keep_their_defaults(stat_type, mode, masking):
     assert mask.any() and not mask.all()
 
     tf.random.set_seed(1)
+    bb.beta.assign(tf.where(mask, 2.0 * bb.beta, bb.beta))
     bb.randomize_frequentist()
     beta0 = bb.beta0.numpy()
     np.testing.assert_array_equal(beta0[mask], 1.0)
