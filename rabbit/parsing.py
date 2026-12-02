@@ -746,7 +746,8 @@ def common_parser():
         "--allowNegativeParam",
         default=False,
         action="store_true",
-        help="allow signal strengths to be negative (otherwise constrained to be non-negative)",
+        help="Allow signal strengths to be negative. rabbit_fit.py defaults to "
+        "non-negative strengths. rabbit_limit.py always enables this option.",
     )
 
     parser.add_argument(

@@ -229,8 +229,12 @@ used by [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit
 At each trial signal strength rabbit profiles the observed and background-only
 Asimov likelihoods. A downward fluctuation uses the likelihood at zero signal
 as its reference and the corresponding bounded-statistic tails.
-The limit driver uses linear signal-strength coordinates to allow negative
-unconditional estimates. The upper limit is bounded by the background hypothesis.
+The limit CLI always enables `--allowNegativeParam` and uses linear
+signal-strength coordinates because the derivative of the squared
+parametrization vanishes at zero. This permits negative unconditional estimates
+while retaining the background hypothesis as the lower bound on the upper limit.
+Custom parameter models must honor this choice for a tested POI. Python callers of `Fitter.profiled_nll_at_poi` can also profile
+a square-root-stored POI by supplying the physical signal strength.
 With multiple tested parameters, the common Asimov dataset sets all of them
 to zero, and each limit profiles the other floating parameters.
 

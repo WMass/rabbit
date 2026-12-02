@@ -118,6 +118,8 @@ def do_asymptotic_limits(
     indices = [names.index(key) for key in args.asymptoticLimits]
     if any(idx in fitter.frozen_indices for idx in indices):
         raise ValueError("A parameter requested for a limit is frozen")
+    # A custom parameter model can choose squared storage independently of
+    # the CLI flag. Its Jacobian d(mu)/d(sqrt(mu)) vanishes at the null.
     if not fitter.param_model.allowNegativeParam and any(
         idx < fitter.param_model.npoi for idx in indices
     ):
