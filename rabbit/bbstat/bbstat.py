@@ -327,15 +327,11 @@ class BinByBinStat:
             betagen = tf.where(self.kstat == 0.0, 0.0, betagen)
             self.beta.assign(betagen)
         else:
-            if self.binByBinStatType == "normal-multiplicative":
-                stddev_beta0 = self._constraint_width()
-            elif self.binByBinStatType == "normal-additive":
-                stddev_beta0 = tf.ones_like(self.beta0)
             self.beta.assign(
                 tf.random.normal(
                     shape=tf.shape(self.beta0),
                     mean=self.beta0,
-                    stddev=stddev_beta0,
+                    stddev=self._constraint_width(),
                     dtype=self.beta.dtype,
                 )
             )
@@ -388,15 +384,11 @@ class BinByBinStat:
             )
             self.set_beta0(beta0gen)
         else:
-            if self.binByBinStatType == "normal-multiplicative":
-                stddev_beta = self._constraint_width()
-            elif self.binByBinStatType == "normal-additive":
-                stddev_beta = tf.ones_like(self.beta)
             self.set_beta0(
                 tf.random.normal(
                     shape=tf.shape(self.beta),
                     mean=self.beta,
-                    stddev=stddev_beta,
+                    stddev=self._constraint_width(),
                     dtype=self.beta.dtype,
                 )
             )
