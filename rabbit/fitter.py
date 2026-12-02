@@ -1674,7 +1674,7 @@ class Fitter:
                         shape=[],
                         dtype=self.nobs.dtype,
                     ),
-                    data_variances,
+                    data_var,
                 )
         elif data_randomize == "none":
             self.set_nobs(data_nom, data_variances)

@@ -106,14 +106,17 @@ def test_asimov_fit_follows_the_option(variance, tensor, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("variance", ["data", "mc"])
-def test_toys_follow_the_option(variance, tensor, tmp_path, monkeypatch):
+@pytest.mark.parametrize("weighted", [True, False], ids=["stored-var", "no-stored-var"])
+def test_toys_follow_the_option(variance, weighted, tmp_path, monkeypatch):
     """Normal toys are drawn with the chi2 variance and fitted with it; a
     Poisson toy is fitted with its counts by default, with the MC variance with
     mc."""
+    tensor = _make_tensor(tmp_path, weighted=weighted, mc_weight=MC_WEIGHT)
     options = MC if variance == "mc" else ("--noBinByBinStat",)
     f = _chisq_fitter(tensor, tmp_path, *options)
     data, data_var = f.indata.data_obs, f.indata.data_var
-    want = _mc_variance(f.indata) if variance == "mc" else data_var.numpy()
+    assert (data_var is not None) == weighted
+    fixed_var = _mc_variance(f.indata) if variance == "mc" else data_var
 
     stddevs = []
     normal = tf.random.normal
@@ -123,7 +126,10 @@ def test_toys_follow_the_option(variance, tensor, tmp_path, monkeypatch):
         return normal(*args, **kwargs)
 
     monkeypatch.setattr(tf.random, "normal", recording_normal)
+    tf.random.set_seed(3)
     for data_mode in ("observed", "expected"):
+        center = data if data_mode == "observed" else f.expected_yield()
+        want = center if fixed_var is None else fixed_var
         f.toyassign(
             data,
             data_var,
@@ -136,7 +142,7 @@ def test_toys_follow_the_option(variance, tensor, tmp_path, monkeypatch):
 
     f.toyassign(data, data_var, syst_randomize="none", data_randomize="poisson")
     np.testing.assert_allclose(
-        f.varnobs.numpy(), want if variance == "mc" else f.nobs.numpy(), rtol=1e-12
+        f.varnobs.numpy(), fixed_var if variance == "mc" else f.nobs.numpy(), rtol=1e-12
     )
 
 

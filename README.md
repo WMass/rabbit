@@ -147,6 +147,8 @@ In the case of `--binByBinStatMode full` and `--binByBinStatType gamma` no analy
 - `data` (default): the data variances of the dataset fitted, i.e. those stored with the data (`TensorWriter.add_data` keeps the variances of a weighted histogram) or with a pseudodata set, or those of a toy; otherwise the data themselves (Poisson), and so the expected yields for the Asimov dataset.
 - `mc`: the MC statistical variance of the nominal templates, $\sum_p \mathrm{sumw2}_{b,p}$, for every dataset (data, Asimov, toys, pseudodata). It is a constant, like a data variance, not the variance of the templates at the fit point. As the bin-by-bin statistical uncertainties profile the same MC statistics, it requires `--noBinByBinStat` (and no `--mcStatDebias`).
 
+For normal toys, the fit uses the same per-bin variance as the draw. With `--chisqVariance data` and no stored data variances, this is the toy's mean before randomization (observed or expected, according to `--toysDataMode`). For Poisson toys, the default fit variance is the fluctuated count.
+
 `--covarianceFit` instead uses the full data covariance of the input.
 
 ### Mappings
