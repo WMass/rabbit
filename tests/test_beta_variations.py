@@ -164,3 +164,92 @@ def test_adding_twice_raises(tmp_path):
     writer.add_beta_variations(h, "sig", source_channel="reco", dest_channel="gen")
     with pytest.raises(RuntimeError, match="already added"):
         writer.add_beta_variations(h, "sig", source_channel="reco", dest_channel="gen")
+
+
+def test_coinciding_bins_leave_no_variance_without_a_warning(tmp_path, monkeypatch):
+    """Gen and reco bins coincide (diagonal response, h = sqrt(sumw2)): the beta
+    variations carry the full variance, and round-off neither leaves a remaining
+    variance nor triggers the warning."""
+    nb = 40
+    rng = np.random.default_rng(3)
+    sumw2 = rng.uniform(1.0, 1e4, nb) * np.pi
+    axr = hist.axis.Regular(nb, 0, nb, name="reco")
+    axg = hist.axis.Regular(nb, 0, nb, name="gen")
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([axr], "reco")
+    writer.add_channel([axg], "gen", masked=True)
+    writer.add_process(_hist(axr, sumw2, sumw2), "sig", "reco", signal=True)
+    writer.add_process(_hist(axg, sumw2, sumw2), "sig", "gen", signal=True)
+    h = hist.Hist(axg, axr)
+    h.values()[...] = np.diag(np.sqrt(sumw2))
+
+    def fail(msg, *args, **kwargs):
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(tensorwriter.logger, "warning", fail)
+    writer.add_beta_variations(
+        h, "sig", source_channel="reco", dest_channel="gen", subtract_variance=True
+    )
+    np.testing.assert_array_equal(writer.dict_sumw2["gen"]["sig"], 0.0)
+
+
+def test_destination_flow_bins_are_kept(tmp_path):
+    """A destination channel with flow keeps the rows of its underflow and
+    overflow bins, the source flow bins are dropped, and the variance is
+    subtracted in the flow bins too."""
+    axr = hist.axis.Regular(3, 0, 3, name="reco")
+    axg = hist.axis.Regular(3, 0, 3, name="gen")
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([axr], "reco")
+    writer.add_channel([axg], "gen", masked=True, flow=True)
+    writer.add_process(_hist(axr, BKG, BKG), "sig", "reco", signal=True)
+    hg = hist.Hist(axg, storage=hist.storage.Weight())
+    hg.values(flow=True)[...] = 100.0
+    hg.variances(flow=True)[...] = 100.0
+    writer.add_process(hg, "sig", "gen", signal=True)
+    h = hist.Hist(axg, axr)
+    rows = 0.5 * np.arange(1.0, 6.0)[:, None] * np.array([1.0, 2.0, 3.0])[None, :]
+    h.values(flow=True)[:, 1:-1] = rows
+    h.values(flow=True)[:, -1] = 1e6  # reco overflow, dropped
+    h.values(flow=True)[:, 0] = 1e6  # reco underflow, dropped
+    writer.add_beta_variations(
+        h, "sig", source_channel="reco", dest_channel="gen", subtract_variance=True
+    )
+    np.testing.assert_array_equal(
+        writer.dict_beta_variations["gen"]["reco"]["sig"], rows
+    )
+    np.testing.assert_allclose(
+        writer.dict_sumw2["gen"]["sig"], 100.0 - np.sum(rows**2, axis=1)
+    )
+
+
+def _two_channel_writer(source_masked=False):
+    axr = hist.axis.Regular(3, 0, 3, name="reco")
+    axg = hist.axis.Regular(3, 0, 3, name="gen")
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([axr], "reco", masked=source_masked)
+    writer.add_channel([axg], "gen", masked=True)
+    writer.add_process(_hist(axr, BKG, BKG), "sig", "reco", signal=True)
+    writer.add_process(_hist(axg, BKG, BKG), "sig", "gen", signal=True)
+    return writer
+
+
+def test_masked_source_raises():
+    writer = _two_channel_writer(source_masked=True)
+    with pytest.raises(RuntimeError, match="unmasked source channel"):
+        writer.add_beta_variations(
+            _response_hist(np.ones((3, 3))),
+            "sig",
+            source_channel="reco",
+            dest_channel="gen",
+        )
+
+
+def test_source_bin_count_mismatch_raises():
+    writer = _two_channel_writer()
+    h = hist.Hist(
+        hist.axis.Regular(3, 0, 3, name="gen"), hist.axis.Regular(4, 0, 4, name="reco")
+    )
+    h.values()[...] = 1.0
+    with pytest.raises(RuntimeError, match="source bins"):
+        writer.add_beta_variations(h, "sig", source_channel="reco", dest_channel="gen")

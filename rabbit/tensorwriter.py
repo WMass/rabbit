@@ -1900,16 +1900,19 @@ class TensorWriter:
             explained = np.sum(np.square(variation, dtype=np.float64), axis=-1)
             remaining = sumw2 - explained
             # by Cauchy-Schwarz the correlated part can not exceed the total variance,
-            # up to weights that vary within a bin
+            # up to weights that vary within a bin; where gen and reco bins coincide
+            # the two are equal, and round-off leaves either sign: within a relative
+            # tolerance the remaining variance is 0
+            tol = 1e-9 * np.abs(sumw2)
+            remaining = np.where(np.abs(remaining) <= tol, 0.0, remaining)
             negative = remaining < 0
             if np.any(negative):
-                worst = np.max(
-                    explained[negative] / np.where(sumw2 > 0, sumw2, 1)[negative]
-                )
+                with np.errstate(divide="ignore"):  # inf for no variance at all
+                    excess = explained[negative] / sumw2[negative] - 1.0
                 logger.warning(
                     f"Beta variations of {process} in {dest_channel} exceed its variance "
-                    f"in {np.sum(negative)} bin(s) (up to {worst:.3g} times), "
-                    "set its remaining variance there to 0"
+                    f"in {np.sum(negative)} bin(s) (by up to {np.max(excess):.3g} of "
+                    "it), set its remaining variance there to 0"
                 )
                 remaining = np.where(negative, 0.0, remaining)
             self.dict_sumw2[dest_channel][process] = remaining.astype(sumw2.dtype)
