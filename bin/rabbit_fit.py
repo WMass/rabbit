@@ -73,6 +73,19 @@ def make_parser():
         help="run likelihood contour scan on the specified variable pairs",
     )
     parser.add_argument(
+        "--significance",
+        default=None,
+        type=str,
+        nargs="*",
+        help="Discovery significance of the given POIs, of all POIs without an "
+        "argument: q0 = 2*(NLL(POI = 0) - NLL_min) with every other parameter "
+        "profiled (the other POIs too), one-sided (0 for a best fit at or "
+        "below 0), Z = sqrt(q0), "
+        "p0 = Phi(-Z). With -t -1 it is the expected significance at "
+        "--expectSignal. A fit to data needs the POI unblinded (--unblind). "
+        "Stored as results['significance'][POI] = {q0, Z, p0, poi_hat}.",
+    )
+    parser.add_argument(
         "--scan",
         default=None,
         type=str,
@@ -754,6 +767,17 @@ def save_hists(args, mappings, fitter, ws, prefit=True, profile=False, blind=Fal
                 fitter.cov.assign(tf.constant(cov_prefit))
 
 
+def significance_pois(args, fitter):
+    """The POIs --significance tests: the ones it names, or all of them."""
+    pois = [str(p) for p in fitter.parms[: fitter.param_model.npoi].astype(str)]
+    if not args.significance:
+        return pois
+    unknown = [p for p in args.significance if p not in pois]
+    if unknown:
+        raise ValueError(f"--significance: {unknown} are not POIs; the POIs are {pois}")
+    return list(args.significance)
+
+
 def global_impacts_covariance_refusal(args, fits):
     """Why the global impacts cannot run with these flags, or None if they can.
 
@@ -1365,6 +1389,17 @@ def fit(args, fitter, ws, dofit=True):
             base_name="global_impacts_asym",
         )
 
+    if args.significance is not None:
+        significance = {}
+        for param in significance_pois(args, fitter):
+            res = fitter.significance(param)
+            logger.info(
+                f"Significance of {param} (best fit {res['poi_hat']:.4g}): "
+                f"q0 = {res['q0']:.4g}, Z = {res['Z']:.3f}, p0 = {res['p0']:.3g}"
+            )
+            significance[param] = res
+        ws.add_value(significance, "significance")
+
     # Likelihood scans
     if args.scan is not None:
         parms = np.array(fitter.parms).astype(str) if len(args.scan) == 0 else args.scan
@@ -1660,6 +1695,27 @@ def main():
         do_blinding=any(blinded_fits),
         globalImpactsFromJVP=not args.globalImpactsDisableJVP,
     )
+
+    # Before the fit, rather than after it has run: a frozen POI has no
+    # significance to test, and a blinded POI's cannot be computed, and would
+    # unblind it if it could
+    if args.significance is not None:
+        pois = significance_pois(args, ifitter)
+        names = list(ifitter.parms.astype(str))
+        is_frozen = ifitter.frozen_params_mask.numpy()
+        frozen = [p for p in pois if is_frozen[names.index(p)]]
+        if frozen:
+            raise Exception(
+                f"--significance needs the POI free, but {' '.join(frozen)} "
+                "is frozen in this fit (--freezeParameters)"
+            )
+        blinded = [p for p in pois if ifitter.poi_is_blinded(p)]
+        if blinded:
+            raise Exception(
+                f"--significance needs the POI unblinded in a fit to data: add "
+                f"--unblind {' '.join(blinded)}, or compute the expected "
+                "significance alone with -t -1"
+            )
 
     # Not an incompatibility -- these converge to the same answer -- so it is a
     # warning rather than an entry in the refusal list above, whose value is
