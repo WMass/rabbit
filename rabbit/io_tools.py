@@ -9,6 +9,15 @@ from wums import ioutils  # isort: skip
 CONTOUR_SCAN = "contour_scan"
 
 
+def _one_sigma(h_contour):
+    """The 1 sigma intervals of a --contourScan result, or None when the fit did
+    not scan that level (e.g. --contourLevels 2)."""
+    for level in h_contour.axes["confidence_level"]:
+        if float(level) == 1.0:
+            return h_contour[{"confidence_level": level}]
+    return None
+
+
 def get_fitresult(fitresult_filename, result=None, meta=False):
     if isinstance(fitresult_filename, str):
         h5file = h5py.File(fitresult_filename, mode="r")
@@ -59,7 +68,12 @@ def read_impacts_poi(
             raise ValueError(
                 "Asymmetric impacts need a fit run with --asymImpacts or --contourScan"
             )
-        h_impacts = fitresult[CONTOUR_SCAN].get()[{"confidence_level": "1.0"}]
+        h_impacts = _one_sigma(fitresult[CONTOUR_SCAN].get())
+        if h_impacts is None:
+            raise ValueError(
+                "Asymmetric impacts need a fit run with --asymImpacts or "
+                "--contourScan, the latter with 1 in its --contourLevels"
+            )
     else:
         impact_name = "impacts"
         if impact_type != "traditional":
@@ -162,11 +176,13 @@ def asym_constraints(fitresult, labels, sigmas, prefit=False):
     if "impacts_asym" in fitresult.keys():
         sources.append(fitresult["impacts_asym"].get())
     if CONTOUR_SCAN in fitresult.keys():
-        h = fitresult[CONTOUR_SCAN].get()
-        sources.append(h[{"confidence_level": "1.0"}])
+        h = _one_sigma(fitresult[CONTOUR_SCAN].get())
+        if h is not None:
+            sources.append(h)
     if not sources:
         raise ValueError(
-            "Asymmetric constraints need a fit run with --asymImpacts or --contourScan"
+            "Asymmetric constraints need a fit run with --asymImpacts or "
+            "--contourScan, the latter with 1 in its --contourLevels"
         )
 
     index = {str(label): i for i, label in enumerate(labels)}

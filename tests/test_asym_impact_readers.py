@@ -169,6 +169,60 @@ def test_asym_without_a_scan_says_what_is_missing(fitresult):
         io_tools.read_impacts_poi(bare, POI, asym=True)
 
 
+class _Stored:
+    def __init__(self, h):
+        self._h = h
+
+    def get(self):
+        return self._h
+
+
+def _with_contour_level(fitresult, level):
+    """The fit's 1 sigma contour scan, labelled as another --contourLevels."""
+    h = fitresult[io_tools.CONTOUR_SCAN].get()
+    axes = [
+        (
+            hist.axis.StrCategory([level], name=ax.name)
+            if ax.name == "confidence_level"
+            else ax
+        )
+        for ax in h.axes
+    ]
+    out = hist.Hist(*axes, storage=h.storage_type())
+    out.view()[...] = h.view()
+    return {**fitresult, io_tools.CONTOUR_SCAN: _Stored(out)}
+
+
+def test_a_contour_scan_without_1_sigma_is_not_read_as_one(fitresult):
+    # --contourLevels 2: the 1 sigma constraints come from --asymImpacts
+    two = _with_contour_level(fitresult, "2.0")
+    _, _, c = io_tools.get_pulls_and_constraints(two, asym=True)
+    _, _, c_impacts = io_tools.get_pulls_and_constraints(
+        _without(fitresult, io_tools.CONTOUR_SCAN), asym=True
+    )
+    np.testing.assert_array_equal(c, c_impacts)
+    # without --asymImpacts it says what is missing
+    bare = _without(two, "impacts_asym")
+    with pytest.raises(ValueError, match="1 in its --contourLevels"):
+        io_tools.get_pulls_and_constraints(bare, asym=True)
+    with pytest.raises(ValueError, match="1 in its --contourLevels"):
+        io_tools.read_impacts_poi(bare, POI, asym=True)
+
+
+def test_contour_levels_are_compared_as_numbers(fitresult):
+    # workspace.add_contour_scan_hist labels an integer level "1", not "1.0"
+    one = _without(_with_contour_level(fitresult, "1"), "impacts_asym")
+    ref = _without(fitresult, "impacts_asym")
+    np.testing.assert_array_equal(
+        io_tools.read_impacts_poi(one, POI, asym=True)[0],
+        io_tools.read_impacts_poi(ref, POI, asym=True)[0],
+    )
+    np.testing.assert_array_equal(
+        io_tools.get_pulls_and_constraints(one, asym=True)[2],
+        io_tools.get_pulls_and_constraints(ref, asym=True)[2],
+    )
+
+
 @pytest.mark.parametrize("ungroup", [False, True], ids=["grouped", "ungrouped"])
 def test_print_impacts_asym(fitfile, ungroup):
     cmd = [_bin("rabbit_print_impacts.py"), fitfile, "--asymImpacts"]
