@@ -1696,12 +1696,20 @@ def main():
         globalImpactsFromJVP=not args.globalImpactsDisableJVP,
     )
 
-    # Before the fit: a blinded POI's significance cannot be computed, and would
+    # Before the fit, rather than after it has run: a frozen POI has no
+    # significance to test, and a blinded POI's cannot be computed, and would
     # unblind it if it could
     if args.significance is not None:
-        blinded = [
-            p for p in significance_pois(args, ifitter) if ifitter.poi_is_blinded(p)
-        ]
+        pois = significance_pois(args, ifitter)
+        names = list(ifitter.parms.astype(str))
+        is_frozen = ifitter.frozen_params_mask.numpy()
+        frozen = [p for p in pois if is_frozen[names.index(p)]]
+        if frozen:
+            raise Exception(
+                f"--significance needs the POI free, but {' '.join(frozen)} "
+                "is frozen in this fit (--freezeParameters)"
+            )
+        blinded = [p for p in pois if ifitter.poi_is_blinded(p)]
         if blinded:
             raise Exception(
                 f"--significance needs the POI unblinded in a fit to data: add "

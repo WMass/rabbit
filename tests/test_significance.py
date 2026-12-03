@@ -272,6 +272,24 @@ def test_rabbit_fit_refuses_a_blinded_poi_before_fitting(tmp_path):
     assert not list(tmp_path.glob("fitresults*"))
 
 
+def test_rabbit_fit_refuses_a_frozen_poi_before_fitting(tmp_path):
+    out = _rabbit_fit(
+        _toy(tmp_path),
+        "-o",
+        str(tmp_path),
+        "-t",
+        "-1",
+        "--freezeParameters",
+        "sig",
+        "--significance",
+        check=False,
+    )
+    assert out.returncode != 0
+    assert "sig is frozen in this fit" in out.stderr
+    assert "Perform iterative fit" not in out.stderr
+    assert not list(tmp_path.glob("fitresults*"))
+
+
 def test_rabbit_fit_names_unknown_pois(tmp_path):
     out = _rabbit_fit(
         _toy(tmp_path),
