@@ -532,10 +532,40 @@ jobs:
           rabbit_limit.py $RABBIT_OUTDIR/test_tensor_bsm.hdf5 -o $RABBIT_OUTDIR/ --postfix bsm
           -t 0 --unblind --expectSignal bsm1 0 --expectSignal bsm2 1 --allowNegativeParam --asymptoticLimits bsm1 --levels 0.05
 
-      - name: bsm limits on channel 
+      - name: expected-only bsm limits
         run: >-
-          rabbit_limit.py $RABBIT_OUTDIR/test_tensor_bsm.hdf5 -o $RABBIT_OUTDIR/ --postfix bsm
-          -t 0 --unblind --paramModel Mixture bsm1 sig --expectSignal bsm1_sig_mixing 0 --asymptoticLimits bsm1_sig_mixing --levels 0.05 --allowNegativeParam
+          rabbit_limit.py $RABBIT_OUTDIR/test_tensor_bsm.hdf5 -o $RABBIT_OUTDIR/ --postfix bsm_expected
+          -t -1 --expectSignal bsm1 0 --expectSignal bsm2 1 --asymptoticLimits bsm1 --levels 0.05
+
+      - name: bsm limits on masked channel yield
+        run: >-
+          rabbit_limit.py $RABBIT_OUTDIR/test_tensor_bsm.hdf5 -o $RABBIT_OUTDIR/ --postfix bsm_mapped
+          -t 0 --unblind --paramModel Mixture bsm1 sig --expectSignal bsm1_sig_mixing 0
+          --asymptoticLimits bsm1_sig_mixing --levels 0.05 --allowNegativeParam -m Select bsm1_masked
+
+      - name: check bsm upper limits
+        run: |
+          python - <<'PYTHON'
+          import os
+          import numpy as np
+          from rabbit import io_tools
+
+          for tag, group in (("bsm", None), ("bsm_mapped", None), ("bsm_expected", "asimov")):
+              path = os.path.join(os.environ["RABBIT_OUTDIR"], f"limits_{tag}.hdf5")
+              result = io_tools.get_fitresult(path, result=group)
+              for mode in ("gaussian", "likelihood"):
+                  expected = result[f"{mode}_asymptoticLimits_expected"].get().values()
+                  assert expected.shape == (1, 1, 5), expected.shape
+                  assert np.isfinite(expected).all() and (expected > 0).all(), expected
+                  assert (np.diff(expected, axis=-1) > 0).all(), expected
+                  key = f"{mode}_asymptoticLimits_observed"
+                  if group == "asimov":
+                      assert key not in result, (tag, key)
+                  else:
+                      observed = result[key].get().values()
+                      assert observed.shape == (1, 1), observed.shape
+                      assert np.isfinite(observed).all() and (observed > 0).all(), observed
+          PYTHON
 
   plotting:
     runs-on: [self-hosted, linux, x64]

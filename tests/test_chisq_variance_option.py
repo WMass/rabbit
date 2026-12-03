@@ -24,7 +24,7 @@ from .test_chisq_data_variances import (
     _driver,
     _driver_fit,
     _make_tensor,
-    record_chisq_variances,
+    record_limit_variances,
     run_limit,
 )
 
@@ -178,12 +178,17 @@ def test_pseudodata_fit_follows_the_option(variance, tensor, tmp_path, monkeypat
 def test_limit_fits_follow_the_option(tensor, tmp_path, monkeypatch):
     """rabbit_limit.py: the fits to the data and to the Asimov dataset of the
     background-only fit all take the MC variance."""
-    mc_variance = _mc_variance(inputdata.FitInputData(str(tensor)))
-    calls = record_chisq_variances(monkeypatch)
+    indata = inputdata.FitInputData(str(tensor))
+    data, mc_variance = indata.data_obs.numpy(), _mc_variance(indata)
+    fits, covariances = record_limit_variances(monkeypatch)
     run_limit(monkeypatch, tensor, tmp_path / "limit", *MC)
-    assert len(calls) >= 3, f"expected 3 datasets, got {len(calls)}"
-    for _, varnobs in calls:
-        np.testing.assert_array_equal(varnobs, mc_variance)
+
+    assert {frozen for frozen, n, _ in fits if np.array_equal(n, data)} == {False, True}
+    assert any(not np.array_equal(n, data) for n, _ in covariances)
+    for _, _, var in fits:
+        np.testing.assert_array_equal(var, mc_variance)
+    for _, var in covariances:
+        np.testing.assert_array_equal(var, mc_variance)
 
 
 @pytest.mark.parametrize(

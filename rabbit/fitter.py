@@ -24,6 +24,7 @@ from rabbit.common import match_regexp_params
 from rabbit.constraints import postfit as constraints_postfit
 from rabbit.constraints import scipy_adapter
 from rabbit.constraints import warm_start as tc_warm
+from rabbit.constraints.constraints import Constraints
 from rabbit.floating_coordinates import FloatingCoordinates
 from rabbit.impacts import (
     asym_impacts,
@@ -40,7 +41,7 @@ from rabbit.minimizer import (
 from rabbit.param_models.param_model import (
     compute_batched as param_model_compute_batched,
 )
-from rabbit.snapshot import Snapshotter, snapshot_on_signal
+from rabbit.snapshot import Snapshotter, sibling_snapshot_path, snapshot_on_signal
 from rabbit.tfhelpers import edmval_cov
 
 logger = logging.child_logger(__name__)
@@ -49,6 +50,29 @@ logger = logging.child_logger(__name__)
 # what each mode does). Single source of truth for the CLI choices and the
 # contour_scan validation.
 CONTOUR_HESS_MODES = ("exact", "hvp", "frozen", "bfgs", "sr1")
+
+
+class _LimitMappingConstraint(Constraints):
+    """Hold a scalar mapping of the profiled yields at a tested limit value."""
+
+    def __init__(self, fitter, mapping, target):
+        super().__init__(fitter.indata)
+        self.fitter = fitter
+        self.mapping = mapping
+        self.target = target
+        self.labels = ["limit mapping"]
+        self.lower = self.upper = [0.0]
+        # Normalize displacements so that trust-constr's absolute feasibility
+        # tolerance is meaningful for both event counts and branching fractions.
+        current = float(self._prediction().numpy())
+        self.scale = abs(current - target) or 1.0
+
+    def _prediction(self):
+        value, _ = self.fitter.expected_events(self.mapping, compute_variance=False)
+        return tf.reshape(value, [])
+
+    def values(self, x):
+        return tf.reshape((self._prediction() - self.target) / self.scale, [1])
 
 
 def make_fitter(indata, param_model, options, **kwargs):
@@ -4830,9 +4854,7 @@ class Fitter:
         if len(self.regularizers):
             lpenalty = self._compute_lpenalty(nexpfullcentral[:, 0])[None]
 
-        lext = external_likelihood.compute_external_nll(
-            self.external_terms, x, self.indata.dtype, full_nll=full_nll
-        )
+        lext = self._compute_external_nll(full_nll=full_nll, x=x)
 
         # None unless de-biasing; own point only, B = 1
         lmcstat = self._compute_mcstat_penalty(full_nll=full_nll)
@@ -4863,7 +4885,34 @@ class Fitter:
         ]
         return tf.add_n(penalties)
 
-    def _compute_external_nll(self, full_nll=False):
+    def center_asimov_external_terms(self):
+        """Place the Asimov auxiliary likelihoods at this generating point.
+
+        In the quadratic approximation their expected score vanishes at the
+        generating parameters and their curvature stays H. A pure linear term
+        contributes no expected information. MC-stat de-biasing terms are
+        correction terms, handled separately by set_mcstat_asimov().
+        """
+        if not self.external_terms:
+            return
+        self.external_terms = [
+            dict(term, center=tf.gather(self.x, term["indices"]), grad=None, const=0.0)
+            for term in self.external_terms
+        ]
+        # The conditional data fit may already have traced the observed terms.
+        self._retrace_tf_functions()
+
+    def _raw_coordinates_with_freezes(self, x):
+        """Keep raw-coordinate penalties constant along every frozen direction.
+
+        These terms use the stored coordinates, so they bypass the freeze mask
+        in get_x(). Preserve their values and their coupling to floating
+        parameters while excluding frozen directions from gradients and HVPs.
+        """
+        mask = tfh.per_parameter(self.frozen_params_mask, x)
+        return tf.where(mask, tf.stop_gradient(x), x)
+
+    def _compute_external_nll(self, full_nll=False, x=None):
         """Sum of external likelihood term contributions.
 
         Each term contributes ``g_i^T x_sub + 0.5 x_sub^T H_i x_sub + const_i``,
@@ -4875,8 +4924,11 @@ class Fitter:
         expanded, so the centering constant has to be added back explicitly.
         See :mod:`rabbit.external_likelihood`.
         """
+        if not self.external_terms:
+            return None
+        x = self._raw_coordinates_with_freezes(self.x if x is None else x)
         return external_likelihood.compute_external_nll(
-            self.external_terms, self.x, self.indata.dtype, full_nll=full_nll
+            self.external_terms, x, self.indata.dtype, full_nll=full_nll
         )
 
     def _mcstat_terms_in_nll(self):
@@ -4923,10 +4975,12 @@ class Fitter:
         if self._mcstat_debias_suspended:
             return None
         terms = []
+        if self.mcstat_terms or self.mcstat_debias_active:
+            x = self._raw_coordinates_with_freezes(self.x)
         if self.mcstat_terms:
             terms.append(
                 external_likelihood.compute_external_nll(
-                    self.mcstat_terms, self.x, self.indata.dtype, full_nll=full_nll
+                    self.mcstat_terms, x, self.indata.dtype, full_nll=full_nll
                 )
             )
         if self.mcstat_bb_vref is not None:
@@ -4934,7 +4988,7 @@ class Fitter:
         if self.mcstat_debias_active:
             # Asimov recentring (set_mcstat_asimov); zero unless set
             terms.append(
-                -tf.reduce_sum(self.mcstat_asimov_g0 * (self.x - self.mcstat_asimov_x0))
+                -tf.reduce_sum(self.mcstat_asimov_g0 * (x - self.mcstat_asimov_x0))
             )
         return tf.add_n(terms) if terms else None
 
@@ -6801,6 +6855,122 @@ class Fitter:
             intervals[i] = val
 
         return intervals, params_values
+
+    def valid_limit_means(self, means=None):
+        """Empty Poisson bins still require finite, nonnegative expectations."""
+        if self.chisqFit or self.covarianceFit:
+            return True
+        if means is None:
+            means = self.expected_yield(profile=True)
+        return bool(tf.reduce_all(tf.math.is_finite(means) & (means >= 0)))
+
+    def profiled_nll_at_poi(self, param, value, mapping=None):
+        """Profile the reduced NLL at a parameter value or scalar mapping.
+
+        A signal strength is in reported signal-strength units, including for
+        a POI stored as its square root. With a mapping the equality is on the
+        observable itself, so every floating parameter can contribute to it.
+        The tested parameter must be unblinded. For a general mapping every
+        parameter must be unblinded since its dependencies are unknown.
+        """
+        indices = np.flatnonzero(self.parms.astype(str) == param)
+        if len(indices) != 1:
+            raise ValueError(f"Expected one parameter named {param!r}")
+        idx = indices.item()
+        if idx in self.frozen_indices:
+            raise ValueError(f"Cannot set a limit on frozen parameter {param!r}")
+        blinded = self.blinding.blinded_parameter_mask()
+        if np.any(blinded if mapping is not None else blinded[idx]):
+            raise ValueError(
+                "A physical likelihood profile requires an unblinded target"
+            )
+
+        xbest = self.x.numpy()
+        # Conditional fits share the model and its compiled likelihood with
+        # the parent fit, but have their own minimizer status and snapshots.
+        attributes = (
+            "frozen_params",
+            "constraints",
+            "minimizer_method",
+            "minimizer_gtol",
+            "minimizer_xtol",
+            "minimizer_result",
+            "_constraint_info",
+            "_fit_preconditioned",
+            "_warm_start_info",
+            "_warm_barrier",
+            "snapshot_file",
+        )
+        saved = {key: getattr(self, key) for key in attributes}
+        try:
+            self.snapshot_file = sibling_snapshot_path(self.snapshot_file, "limit")
+            self.minimizer_result = None
+            if mapping is None:
+                xval = xbest.copy()
+                if (
+                    idx < self.param_model.npoi
+                    and not self.param_model.allowNegativeParam
+                ):
+                    if value < 0:
+                        raise ValueError(f"{param} must be nonnegative")
+                    value = np.copysign(np.sqrt(value), xbest[idx])
+                xval[idx] = value
+                self.x.assign(xval)
+                self.frozen_params = [*self.frozen_params, self.parms[idx]]
+                self.update_frozen_params()
+            else:
+                constraint = _LimitMappingConstraint(self, mapping, value)
+                self.constraints = [*self.constraints, constraint]
+                self.minimizer_method = "trust-constr"
+                if self.minimizer_gtol is None:
+                    self.minimizer_gtol = 1e-8
+                if self.minimizer_xtol is None:
+                    self.minimizer_xtol = 1e-10
+
+            if len(self.floating_indices):
+                self.minimize()
+            elif self.constraints:
+                # All coordinates are fixed. Check the hard constraints even
+                # though there is no minimization to do.
+                self.build_scipy_constraints(self.x.numpy())
+
+            result = self.minimizer_result
+            if result is not None:
+                # With zero (default) optimizer tolerances, ordinary fits can
+                # report precision loss at a good minimum. Check the remaining
+                # NLL improvement there; a constrained optimum uses the KKT
+                # residual and primal feasibility instead.
+                if self.constraints:
+                    optimality = getattr(result, "optimality", np.inf)
+                    violation = getattr(result, "constr_violation", np.inf)
+                    if not (
+                        optimality <= max(1e-5, self.minimizer_gtol or 0)
+                        and violation <= 1e-6
+                    ):
+                        raise RuntimeError(
+                            f"Conditional fit at {param} = {value} has "
+                            f"optimality {optimality} and constraint violation {violation}"
+                        )
+                elif not result.success:
+                    _, grad = self.loss_val_grad()
+                    edm, _ = self.edmval_cov_rows_hessfree(grad, [])
+                    if not 0 <= edm <= 1e-5:
+                        raise RuntimeError(
+                            f"Conditional fit at {param} = {value} has EDM {edm}"
+                        )
+            if not self.valid_limit_means():
+                raise ValueError(
+                    f"Invalid Poisson expectation while profiling {param} at {value}"
+                )
+            nll = float(self.reduced_nll().numpy())
+            if not np.isfinite(nll):
+                raise ValueError(f"Nonfinite conditional NLL for {param} at {value}")
+            return nll
+        finally:
+            self.x.assign(xbest)
+            for key, original in saved.items():
+                setattr(self, key, original)
+            self.update_frozen_params()
 
     def contour_scan2D(self, param_tuple, nll_min, cl=1, n_points=16):
         # Not yet working

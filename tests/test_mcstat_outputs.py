@@ -14,6 +14,7 @@ import scipy.stats
 import tensorflow as tf
 
 from rabbit import fitter
+from rabbit.mappings.helpers import load_mapping
 from tests.mcstat_helpers import (
     LINEAR_CHISQ,
     REPO,
@@ -235,6 +236,23 @@ def test_rabbit_limit_uses_the_sandwich_and_adjusted_contours(tmp_path):
     np.testing.assert_allclose(
         rl._mcstat_contour_factor(f, idx=0), C[0, 0] / S[0, 0], rtol=1e-8
     )
+
+
+def test_limit_adjustment_for_a_single_process_yield(tmp_path):
+    from .test_chisq_data_variances import _driver
+
+    fn, _ = make_small_fold_toy(tmp_path, 4)
+    f = fit_toy(fn, tmp_path, *LINEAR_CHISQ, "--mcStatDebias", "kfold")
+    driver = _driver("rabbit_limit")
+    driver._postfit_cov(f)
+
+    # With fixed templates the selected yield is proportional to mu_flat, so
+    # its curvature/sandwich variance ratio equals the POI's own ratio.
+    flat = load_mapping("Select", f.indata, "ch0", "flat", "x:sum")
+    idx = list(f.parms.astype(str)).index("flat")
+    expected = float(f.mcstat_cov_curv[idx, idx] / f.cov[idx, idx])
+    actual = driver._mcstat_contour_factor(f, mapping=flat)
+    np.testing.assert_allclose(actual, expected, rtol=1e-8)
 
 
 def test_projection_test_refuses_an_ill_posed_projection(tmp_path):
