@@ -241,11 +241,15 @@ A folded up/down pair takes any `symmetrize` mode; `linear`/`quadratic` split it
 into `SymAvg` and `SymDiff` in every fold, as for the full pair
 (`TensorWriter.fold_symmetrize_modes`). A folded systematic gets the full logk
 (1/`k` of it for the additive `normal` form) in every fold of the bins where its
-process has no fold structure (a negative fold, or no MC-stat variance), and in
-the folds with fewer effective MC events `sumw^2/sumw2` than
-`TensorWriter(mcstat_fold_min_kstat=3)` (on by default, 0 disables it): there the
-per-fold variation is the ratio of two sums dominated by their noise (e.g.
-cancelling negative weights), and its logk can be arbitrarily large. This
+process has no fold structure (a negative fold, or no MC-stat variance), and the
+full relative variation in the folds with fewer effective MC events
+`sumw^2/sumw2` than `TensorWriter(mcstat_fold_min_kstat=3)` (on by default, 0
+disables it): the full logk for `log_normal`, the full additive variation times
+the fold's share of the nominal `n_f/n` for `normal` (so that a proportional
+variation stays proportional, and the folds keep summing to the full variation
+where it is). There the per-fold variation is the ratio of two sums dominated by
+their noise (e.g. cancelling negative weights), and its logk can be arbitrarily
+large. This
 threshold is per fold and changes the folded systematics only; the fitter's
 `--mcStatFoldMinKstat` (off by default, below) instead uses the full-sample kstat
 of a (bin, process) template and takes the whole template, nominal and logk, out
@@ -349,8 +353,10 @@ folded.
   deviation of a fold's variation from it is taken relative to the fold-scale
   nominal: `c_f,s = (k logk_f,s − logk_s)/|n|`, the fractional change of a
   rescaled fold per unit `θ`, which is the `log_normal` exponent deviation to
-  first order (an absolute deviation would make τ a number of events). The norm
-  has no gap but a tail of low-statistics templates:
+  first order (an absolute deviation would make τ a number of events). An empty
+  fold does not enter the `log_normal` norm: it predicts zero whatever its logk,
+  which the writer sets to 0 (an additive variation of an empty fold does count).
+  The norm has no gap but a tail of low-statistics templates:
   in the W-mass fit 95% of the MC yield is below 0.003, and above 0.1 lie 96
   templates (6·10⁻⁵ of the MC yield; W→τν and Z→ττ) without the sidebands and
   12281 (2·10⁻⁴, median kstat ~16) with the isolation/mT sidebands; the runaway

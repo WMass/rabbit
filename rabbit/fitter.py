@@ -2378,14 +2378,21 @@ class Fitter:
         drifts (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a). Those templates are a
         small part of the yield (W-mass fit: 6e-5 of the MC yield above 0.1, 2e-4
         with the isolation/mT sidebands); everywhere else the folds keep their own
-        variations. The decision depends on the templates only.
+        variations. The decision depends on the templates only. An empty fold
+        does not count for log_normal: it predicts zero whatever its logk.
         """
         tau = self.mcstat_fold_max_dev
         if self.logk_folds_delta is not None:
             # sparse (log_normal, symmetric folded systematics only): the
             # per-fold delta against the full logk, [k, nnz, nfolded]
             delta = self.logk_folds_delta
-            dev = tf.reduce_max(tf.norm(delta, axis=-1), axis=0)  # [nnz]
+            # an empty fold predicts 0 whatever its logk (0, as written)
+            dev_f = tf.where(
+                self.indata.norm_folds == 0.0,
+                tf.zeros([], delta.dtype),
+                tf.norm(delta, axis=-1),
+            )
+            dev = tf.reduce_max(dev_f, axis=0)  # [nnz]
             flag = dev > tau
             self.logk_folds_delta = tf.where(
                 flag[None, :, None], tf.zeros_like(delta), delta
@@ -2419,6 +2426,14 @@ class Fitter:
                 if normal:
                     dev_f = tf.math.divide_no_nan(
                         dev_f, tf.abs(norm[None, b0 : b0 + chunk]) / k
+                    )
+                else:
+                    # an empty fold predicts 0 whatever its logk (0, as written);
+                    # an additive variation of one is part of the full one
+                    dev_f = tf.where(
+                        self.indata.norm_folds[:, b0 : b0 + chunk] == 0.0,
+                        tf.zeros([], dev_f.dtype),
+                        dev_f,
                     )
                 devs.append(tf.reduce_max(dev_f, axis=0))
             dev = tf.concat(devs, axis=0)  # [nbinsfull, nproc]

@@ -858,7 +858,8 @@ def common_parser():
         "not reliable (templates of a few MC events with large weights), and the "
         "fit can drift along such directions. For normal systematics the deviation "
         "of a fold's additive variation is taken relative to the fold-scale "
-        "nominal, (k logk_fold - logk) / |nominal|. The decision depends on the "
+        "nominal, (k logk_fold - logk) / |nominal|; for log_normal an empty fold "
+        "does not count. The decision depends on the "
         "templates only; the number of templates concerned is logged. 0, the "
         "default, disables it; 0.1 is used for the W-mass fits.",
     )

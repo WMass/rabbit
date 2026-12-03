@@ -72,7 +72,7 @@ class TensorWriter:
         # full template / k): [channel][process] -> bool [nbinschan]
         self.dict_flat_folds = {}
         # folds with fewer effective MC events kstat = sumw^2 / sumw2 than
-        # mcstat_fold_min_kstat: a folded systematic gets the full logk there,
+        # mcstat_fold_min_kstat: a folded systematic gets the full variation there,
         # the ratio of two of their sums being dominated by noise (e.g.
         # cancelling negative weights). [channel][process] -> bool [k, nbinschan]
         # On by default (3; 0 disables it). It acts per fold and on the folded
@@ -1696,7 +1696,9 @@ class TensorWriter:
         additive normal form), so that the systematic adds no fold structure
         there either; so does a fold with fewer effective MC events (its own
         sumw^2 / sumw2) than mcstat_fold_min_kstat (3 by default), whose own
-        variation is the ratio of two sums dominated by their noise. An empty
+        variation is the ratio of two sums dominated by their noise. For the
+        additive normal form such a fold gets the full variation times its share
+        of the nominal, i.e. the full relative variation, as log_normal. An empty
         fold has no log_normal variation; an additive one keeps its own, as long
         as the full template is not empty."""
         is_pair = isinstance(h, (list, tuple))
@@ -1814,10 +1816,13 @@ class TensorWriter:
                     syst_f, norm_f, kfactor, systematic_type=systematic_type
                 )
 
-        # the full variation, as for a shared systematic (1/k of it per fold for
-        # the additive normal form), where the process has no fold structure and
-        # in the folds with too few effective MC events for a variation of their
-        # own
+        # the full variation where the process has no fold structure and in the
+        # folds with too few effective MC events for a variation of their own:
+        # for log_normal the full logk, the same relative variation in every
+        # fold; for the additive normal form the full variation times the fold's
+        # share of the nominal, its relative variation too (1/k where the folds
+        # are equal, i.e. without fold structure, as for a shared systematic;
+        # 1/k also where the folds are not all non-negative with a positive sum)
         shared = np.zeros(norm_folds.shape, dtype=bool)
         flat = self.dict_flat_folds[channel].get(process)
         if flat is not None:
@@ -1826,7 +1831,15 @@ class TensorWriter:
         if low_kstat is not None:
             shared |= low_kstat
         if np.any(shared):
-            shared_scale = 1.0 / k if systematic_type == "normal" else 1.0
+            if systematic_type == "normal":
+                proportional = (norm_full > 0.0) & np.all(norm_folds >= 0.0, axis=0)
+                shared_scale = np.where(
+                    proportional[None, :],
+                    norm_folds / np.where(proportional, norm_full, 1.0)[None, :],
+                    1.0 / k,
+                )
+            else:
+                shared_scale = 1.0
             logkavg_folds = np.where(
                 shared, shared_scale * logkavg_full[None, :], logkavg_folds
             )

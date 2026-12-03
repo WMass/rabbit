@@ -729,6 +729,41 @@ def test_empty_fold_keeps_its_additive_variation(tmp_path):
     np.testing.assert_allclose(logk_folds[:, :, 0, 0], [[2.0, 0.0], [2.0, 0.0]])
 
 
+@pytest.mark.parametrize("systematic_type", ["log_normal", "normal"])
+def test_low_kstat_fold_keeps_the_full_relative_variation(systematic_type, tmp_path):
+    """A fold below the writer's kstat floor takes the full relative variation:
+    for log_normal the full logk, for the additive normal form the full
+    variation times the fold's share of the nominal. Folds [40, 10], fold 0 one
+    event of weight 30 plus 10 unit-weight ones (kstat 1.8), and a +10%
+    variation: the additive fold variations are [4, 1] and add up to the full 5
+    (an even split would give [2.5, 1])."""
+    ax = hist.axis.Regular(1, 0.0, 1.0, name="x")
+    axf = hist.axis.IntCategory([0, 1], name="mcfold")
+    folds = np.array([[40.0], [10.0]])
+
+    def fold_hist(values, variances):
+        h = hist.Hist(ax, axf, storage=hist.storage.Weight())
+        h.view()["value"] = values.T
+        h.view()["variance"] = variances.T
+        return h
+
+    variances = np.array([[30.0**2 + 10.0], [10.0]])
+    tw = TensorWriter(systematic_type=systematic_type)
+    tw.add_channel([ax], "ch0")
+    tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
+    tw.add_process(fold_hist(folds, variances), "sig", "ch0", fold_axis="mcfold")
+    tw.add_systematic(
+        fold_hist(1.1 * folds, 1.21 * variances), "up", "sig", "ch0", fold_axis="mcfold"
+    )
+    fn = _write(tw, tmp_path, f"low_kstat_share_{systematic_type}.hdf5")
+    _, _, logk, logk_folds = _read_logk(fn)
+    if systematic_type == "normal":
+        np.testing.assert_allclose(logk[0, 0, 0], 5.0, rtol=1e-12)
+        np.testing.assert_allclose(logk_folds[:, 0, 0, 0], [4.0, 1.0], rtol=1e-12)
+    else:
+        np.testing.assert_allclose(logk_folds[:, 0, 0, 0], np.log(1.1), rtol=1e-12)
+
+
 # ---------------------------------------------------------------------------
 # bin-by-bin stat: separately profiled jackknife terms, compensator
 # ---------------------------------------------------------------------------
@@ -1491,6 +1526,83 @@ def test_noisy_additive_fold_templates_take_the_shared_logk(scale, tmp_path):
     assert np.abs(halves[:, 1:] - full[None, 1:]).max() > scale
 
 
+def make_unequal_additive_fold_toy(path):
+    """'sig' with k = 3 unequal folds [60, 30, 10] per bin and additive
+    ('normal') variations: a folded 'shift' of +3 events in total split evenly
+    (fold deviation 0 from the shared variation), and a folded 'noisy' whose
+    fold shifts are [+1, +1, +1] in the first bin and [+5, -1, -1] in the
+    second (deviation (3 * 5 - 3) / 100 = 0.12 relative to the fold-scale
+    nominal).
+    Asimov data. Returns the filename."""
+    nb, k = 2, 3
+    folds = np.tile(np.array([[60.0], [30.0], [10.0]]), (1, nb))
+    ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
+    tw = TensorWriter(systematic_type="normal")
+    tw.add_channel([ax], "ch0")
+    tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
+    tw.add_process(_fold_hist(ax, folds), "sig", "ch0", signal=True, fold_axis="mcfold")
+    tw.add_systematic(
+        _fold_hist(ax, folds + 1.0), "shift", "sig", "ch0", fold_axis="mcfold"
+    )
+    shifts = np.array([[1.0, 5.0], [1.0, -1.0], [1.0, -1.0]])
+    tw.add_systematic(
+        _fold_hist(ax, folds + shifts), "noisy", "sig", "ch0", fold_axis="mcfold"
+    )
+    return _write(tw, path, "additive_unequal_folds.hdf5")
+
+
+def test_noisy_additive_fold_templates_with_unequal_folds(tmp_path):
+    """k = 3 and unequal folds: the additive variation split evenly is not
+    flagged, the bin whose fold shifts deviate by 0.12 of the fold-scale
+    nominal is. The variation of each rescaled half is then the full one (the
+    shared variation, 1/k of the full one per fold, sums to it), there and for
+    the evenly split variation."""
+    fn = make_unequal_additive_fold_toy(tmp_path)
+    f = _fold_fitter(fn, tmp_path, "--mcStatFoldMaxDeviation", "0.1")
+    flags = np.asarray(f.mcstat_fold_shared_templates)[: f.indata.nbins, 0]
+    assert flags.tolist() == [False, True]
+
+    def yields(syst, theta):
+        _set_param(f, "shift", 0.0)
+        _set_param(f, "noisy", 0.0)
+        _set_param(f, syst, theta)
+        halves = np.asarray(f._compute_fold_yields(halves=True))
+        full = np.asarray(f._compute_yields_noBBB(full=False)[0])
+        return halves, full
+
+    h0, n0 = yields("shift", 0.0)
+    for syst, bins in (("shift", [0, 1]), ("noisy", [1])):
+        h1, n1 = yields(syst, 1.0)
+        np.testing.assert_allclose(n1 - n0, 3.0, rtol=1e-12)
+        np.testing.assert_allclose(h1[:, bins] - h0[:, bins], 3.0, rtol=1e-10)
+    # without the protection the noisy bin keeps its own fold variations
+    f = _fold_fitter(fn, tmp_path)
+    h0, _ = yields("noisy", 0.0)
+    h1, _ = yields("noisy", 1.0)
+    np.testing.assert_allclose(h1[:, 1] - h0[:, 1], [15.0, -3.0], rtol=1e-10)
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+def test_empty_fold_is_no_deviation(sparse, tmp_path):
+    """For log_normal an empty fold predicts zero whatever its logk (written as
+    0), so it does not count as a deviation: folds [50, 50, 0] with the same
+    +50% variation in both filled folds are not flagged at tau = 0.1 (the
+    empty fold's logk differs from the full one by log 1.5 = 0.41)."""
+    nb = 3
+    folds = np.array([[50.0] * nb, [50.0] * nb, [0.0] * nb])
+    ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
+    tw = TensorWriter(sparse=sparse)
+    tw.add_channel([ax], "ch0")
+    tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
+    tw.add_process(_fold_hist(ax, folds), "sig", "ch0", signal=True, fold_axis="mcfold")
+    tw.add_systematic(
+        _fold_hist(ax, 1.5 * folds), "up", "sig", "ch0", fold_axis="mcfold"
+    )
+    fn = _write(tw, tmp_path, f"empty_fold_dev_{'sp' if sparse else 'de'}.hdf5")
+    f = _fold_fitter(fn, tmp_path, "--mcStatFoldMaxDeviation", "0.1")
+    assert not np.asarray(f.mcstat_fold_shared_templates).any()
+
+
 def make_asymmetric_fold_toy(path):
     """One bin, two folds of 1000 events, an asymmetric folded pair (up
     [e^0.12, e^-0.12] times the folds, down the nominal, symmetrize=None):
@@ -1545,7 +1657,7 @@ def _proc_index(f, name):
     return procs.index(name)
 
 
-def make_low_kstat_toy(path, folded, systematic_type="log_normal", k=3):
+def make_low_kstat_toy(path, folded, systematic_type="log_normal", k=3, sparse=False):
     """'sig' (~300 unit-weight MC events per bin and fold, folded 'tilt') and
     'few', a background of a few weighted events per bin (full-sample kstat
     between 1 and 3) with a variation 'onefew' carried by part of its events.
@@ -1564,7 +1676,7 @@ def make_low_kstat_toy(path, folded, systematic_type="log_normal", k=3):
     few_up = few.copy()
     few_up[0] *= 1.5
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
-    tw = TensorWriter(systematic_type=systematic_type)
+    tw = TensorWriter(systematic_type=systematic_type, sparse=sparse)
     tw.add_channel([ax], "ch0")
     data = sig.sum(0) + few.sum(0) + rng.normal(0.0, 15.0, nb).round()
     tw.add_data(_hist1d(ax, data), "ch0")
@@ -1578,20 +1690,29 @@ def make_low_kstat_toy(path, folded, systematic_type="log_normal", k=3):
     else:
         tw.add_process(_hist1d(ax, few.sum(0)), "few", "ch0")
         tw.add_systematic(_hist1d(ax, few_up.sum(0)), "onefew", "few", "ch0")
-    name = f"low_kstat_{'folded' if folded else 'flat'}_{systematic_type}.hdf5"
+    name = (
+        f"low_kstat_{'folded' if folded else 'flat'}_{systematic_type}"
+        f"{'_sp' if sparse else ''}.hdf5"
+    )
     return _write(tw, path, name)
 
 
-@pytest.mark.parametrize("systematic_type", ["log_normal", "normal"])
-def test_low_kstat_opt_out_equals_a_process_without_folds(systematic_type, tmp_path):
+@pytest.mark.parametrize(
+    "systematic_type, sparse",
+    [("log_normal", False), ("normal", False), ("log_normal", True)],
+    ids=["log_normal", "normal", "log_normal-sparse"],
+)
+def test_low_kstat_opt_out_equals_a_process_without_folds(
+    systematic_type, sparse, tmp_path
+):
     """A template taken out of the fold structure by --mcStatFoldMinKstat enters
     exactly as one of a process added without folds: the same objective, de-
     biased curvature and sandwich covariance, so no split variance is left on
     it, and the logk of an additive systematic is the shared 1/k of the full
     one. A process added without folds is not touched by the option."""
     kmin = ("--mcStatFoldMinKstat", "10")
-    folded = make_low_kstat_toy(tmp_path, True, systematic_type)
-    flat = make_low_kstat_toy(tmp_path, False, systematic_type)
+    folded = make_low_kstat_toy(tmp_path, True, systematic_type, sparse=sparse)
+    flat = make_low_kstat_toy(tmp_path, False, systematic_type, sparse=sparse)
 
     def state(fn, *extra):
         # away from the nominal point, where the split meat and the halves'
@@ -1604,10 +1725,19 @@ def test_low_kstat_opt_out_equals_a_process_without_folds(systematic_type, tmp_p
         return f, (float(val), np.asarray(grad), np.asarray(h), cov)
 
     f_out, got_out = state(folded, *kmin)
-    ifew = _proc_index(f_out, "few")
-    flags = np.asarray(f_out.mcstat_fold_optout_templates)[: f_out.indata.nbins]
-    assert flags[:, ifew].all() and not flags[:, _proc_index(f_out, "sig")].any()
-    assert not np.any(np.asarray(f_out.indata.sumw2_folds)[:, :, ifew])
+    ifew, isig = _proc_index(f_out, "few"), _proc_index(f_out, "sig")
+    flags = np.asarray(f_out.mcstat_fold_optout_templates)
+    sumw2_folds = np.asarray(f_out.indata.sumw2_folds)
+    if sparse:
+        # [nnz] entries of the sparse norm
+        procs_of = np.asarray(f_out.indata.norm.indices)[:, 1]
+        few, sig = procs_of == ifew, procs_of == isig
+        assert flags[few].all() and not flags[sig].any()
+        assert not np.any(sumw2_folds[:, few])
+    else:
+        flags = flags[: f_out.indata.nbins]
+        assert flags[:, ifew].all() and not flags[:, isig].any()
+        assert not np.any(sumw2_folds[:, :, ifew])
 
     f_flat, got_flat = state(flat, *kmin)
     assert not np.asarray(f_flat.mcstat_fold_optout_templates).any()
