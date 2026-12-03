@@ -5,6 +5,18 @@ import numpy as np
 
 from wums import ioutils  # isort: skip
 
+# name under which rabbit_fit.py --contourScan stores the intervals
+CONTOUR_SCAN = "contour_scan"
+
+
+def _one_sigma(h_contour):
+    """The 1 sigma intervals of a --contourScan result, or None when the fit did
+    not scan that level (e.g. --contourLevels 2)."""
+    for level in h_contour.axes["confidence_level"]:
+        if float(level) == 1.0:
+            return h_contour[{"confidence_level": level}]
+    return None
+
 
 def get_fitresult(fitresult_filename, result=None, meta=False):
     if isinstance(fitresult_filename, str):
@@ -46,11 +58,22 @@ def read_impacts_poi(
     asym=False,
 ):
     # read impacts of a single POI
+    # Asymmetric impacts are [down, up] along the last axis: the shift of the POI
+    # when the nuisance moves to the lower and to the upper end of its interval.
 
     if asym and impact_type == "traditional" and "impacts_asym" not in fitresult.keys():
         # Fallback: read asymmetric traditional impacts from a generic
         # contour scan output if --asymImpacts wasn't run.
-        h_impacts = fitresult["contour_scans"].get()[{"confidence_level": "1.0"}]
+        if CONTOUR_SCAN not in fitresult.keys():
+            raise ValueError(
+                "Asymmetric impacts need a fit run with --asymImpacts or --contourScan"
+            )
+        h_impacts = _one_sigma(fitresult[CONTOUR_SCAN].get())
+        if h_impacts is None:
+            raise ValueError(
+                "Asymmetric impacts need a fit run with --asymImpacts or "
+                "--contourScan, the latter with 1 in its --contourLevels"
+            )
     else:
         impact_name = "impacts"
         if impact_type != "traditional":
@@ -67,11 +90,14 @@ def read_impacts_poi(
     impacts = h_impacts.values()
     labels = np.array(h_impacts.axes["impacts"])
 
-    # if add_total and poi not in labels:
-    if add_total:
+    # the grouped asymmetric impacts already carry their own (asymmetric) Total
+    if add_total and "Total" not in labels:
         h_parms = fitresult["parms"].get()
         total = np.sqrt(h_parms[{"parms": poi}].variance)
-        impacts = np.append(impacts, total)
+        if impacts.ndim == 2:
+            impacts = np.append(impacts, [[-total, total]], axis=0)
+        else:
+            impacts = np.append(impacts, total)
         labels = np.append(labels, "Total")
 
     if pulls:
@@ -132,6 +158,43 @@ def _filter_nuisance_data(
     return filtered_labels, filtered_pulls, filtered_constraints
 
 
+def asym_constraints(fitresult, labels, sigmas, prefit=False):
+    """Asymmetric constraints [down, up] of the parameters `labels`, as shifts
+    from their best fit (down < 0 < up).
+
+    They are the Delta(2NLL) = 1 intervals: from --contourScan for the scanned
+    parameters, otherwise from --asymImpacts, where each scanned nuisance's
+    shift of itself is its interval. Parameters that neither scanned (e.g. the
+    POIs under --asymImpacts) and all prefit constraints keep the symmetric
+    +/- sigma.
+    """
+    constraints = np.stack([-sigmas, sigmas], axis=-1)
+    if prefit:
+        return constraints
+
+    sources = []
+    if "impacts_asym" in fitresult.keys():
+        sources.append(fitresult["impacts_asym"].get())
+    if CONTOUR_SCAN in fitresult.keys():
+        h = _one_sigma(fitresult[CONTOUR_SCAN].get())
+        if h is not None:
+            sources.append(h)
+    if not sources:
+        raise ValueError(
+            "Asymmetric constraints need a fit run with --asymImpacts or "
+            "--contourScan, the latter with 1 in its --contourLevels"
+        )
+
+    index = {str(label): i for i, label in enumerate(labels)}
+    for h in sources:
+        parms = [str(p) for p in h.axes["parms"]]
+        values = h.values()
+        for i, name in enumerate(h.axes["impacts"]):
+            if name in index and name in parms:
+                constraints[index[name]] = values[i, :, parms.index(name)]
+    return constraints
+
+
 def get_pulls_and_constraints(
     fitresult,
     prefit=False,
@@ -144,12 +207,9 @@ def get_pulls_and_constraints(
     labels = np.array(h_parms.axes["parms"])
     pulls = h_parms.values()
 
+    constraints = np.sqrt(h_parms.variances())
     if asym:
-        h_intervals = fitresult["contour_scans"].get()
-        intervals = h_intervals[{"confidence_level": "1.0"}].values()
-        constraints = np.einsum("i j i -> i j", intervals)
-    else:
-        constraints = np.sqrt(h_parms.variances())
+        constraints = asym_constraints(fitresult, labels, constraints, prefit=prefit)
 
     labels, pulls, constraints = _filter_nuisance_data(
         labels,

@@ -38,9 +38,9 @@ conversion = ["uproot", "tqdm"]
 all = ["plotting", "conversion"]
 
 [project.scripts]
-rabbit_debug_inputdata = "bin.debug_inputdata:main"
+rabbit_debug_inputdata = "bin.rabbit_debug_inputdata:main"
 rabbit_fit = "bin.rabbit_fit:main"
-rabbit_limits = "bin.rabbit_limits:main"
+rabbit_limit = "bin.rabbit_limit:main"
 rabbit_plot_cov = "bin.rabbit_plot_cov:main"
 rabbit_plot_hists = "bin.rabbit_plot_hists:main"
 rabbit_plot_hists_uncertainties = "bin.rabbit_plot_hists_uncertainties:main"

@@ -649,7 +649,7 @@ def readFitInfoFromFile(
             impacts, labels = out
             if normalize:
                 idx = np.argwhere(labels == "Total")
-                impacts /= impacts[idx].flatten()
+                impacts /= np.abs(impacts[idx]).flatten()
         else:
             pulls, pulls_prefit, constraints, constraints_prefit, impacts, labels = out
             if normalize:
@@ -664,7 +664,7 @@ def readFitInfoFromFile(
                 )
 
                 idx = np.argwhere(lab == "Total")
-                impacts /= imp[idx].flatten()
+                impacts /= np.abs(imp[idx]).flatten()
 
         if stat > 0 and "stat" in labels:
             idx = np.argwhere(labels == "stat")
@@ -701,8 +701,9 @@ def readFitInfoFromFile(
             impacts = impacts * scale
 
         if asym:
-            df["impact_down"] = impacts[..., 1]
-            df["impact_up"] = impacts[..., 0]
+            # stored as [down, up]: the shift for the nuisance at the lower / upper end
+            df["impact_down"] = impacts[..., 0]
+            df["impact_up"] = impacts[..., 1]
             df["absimpact"] = np.abs(impacts).max(axis=-1)
         else:
             df["impact_down"] = -impacts
@@ -725,12 +726,15 @@ def readFitInfoFromFile(
         df["abspull"] = np.abs(df["pull"])
 
         if asym:
-            if impact_type == "nonprofiled":
-                df["constraint_down"] = -constraints
+            # magnitudes, as the error bars take them; asymmetric constraints are
+            # stored as [down, up] shifts (down < 0). Only the traditional ones
+            # are asymmetric: next to global or nonprofiled impacts they are +/-.
+            if constraints.ndim == 1:
+                df["constraint_down"] = constraints
                 df["constraint_up"] = constraints
             else:
-                df["constraint_down"] = -constraints[..., 1]
-                df["constraint_up"] = constraints[..., 0]
+                df["constraint_down"] = -constraints[..., 0]
+                df["constraint_up"] = constraints[..., 1]
         else:
             df["constraint"] = constraints
             valid = (1 - constraints**2) > 0
@@ -822,8 +826,9 @@ def readHistImpacts(
         impacts = impacts * scale
 
     if asym:
-        df["impact_down"] = impacts[..., 1]
-        df["impact_up"] = impacts[..., 0]
+        # stored as [down, up]: the shift for the nuisance at the lower / upper end
+        df["impact_down"] = impacts[..., 0]
+        df["impact_up"] = impacts[..., 1]
         df["absimpact"] = np.abs(impacts).max(axis=-1)
     else:
         df["impact_down"] = -impacts
@@ -843,8 +848,9 @@ def readHistImpacts(
         df["abspull"] = np.abs(df["pull"])
 
         if asym:
-            df["constraint_down"] = -constraints[..., 1]
-            df["constraint_up"] = constraints[..., 0]
+            # magnitudes; stored as [down, up] shifts (down < 0)
+            df["constraint_down"] = -constraints[..., 0]
+            df["constraint_up"] = constraints[..., 1]
         else:
             df["constraint"] = constraints
             valid = (1 - constraints**2) > 0
