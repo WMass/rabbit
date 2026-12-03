@@ -130,10 +130,10 @@ class CompositeMapping(Mapping):
     def compute_flat(self, params, observables=None):
         exp_list = []
         for m in self.mappings:
+            inputs = observables
             if self.need_processes and not m.need_processes:
-                # in case the composite mapping requires processes but one of the submappings does not, sum them up again
-                observables = tf.reduce_sum(observables, axis=1)
-            result = m.compute_flat(params, observables)
+                inputs = tf.reduce_sum(observables, axis=1)
+            result = m.compute_flat(params, inputs)
             exp_list.append(result)
 
         exp = tf.concat(exp_list, axis=0)
@@ -178,6 +178,8 @@ class ChannelMapping(Mapping):
 
         self.channel = channel
         self.processes = processes
+        if len(processes):
+            self.need_processes = True
         self.term = helpers.Term(indata, channel, processes, **kwargs)
 
         channel_info = indata.channel_info[channel]
@@ -190,7 +192,7 @@ class ChannelMapping(Mapping):
             }
         }
 
-        self.has_data = not channel_info.get("masked", False)
+        self.has_data = self.term.has_data
 
     def compute(self, params, observables):
         return observables

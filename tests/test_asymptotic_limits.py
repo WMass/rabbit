@@ -11,8 +11,10 @@ from scipy.stats import norm
 
 from rabbit import asymptotic_limits, fitter, inputdata, io_tools, tensorwriter
 from rabbit.mappings.helpers import load_mapping
+from rabbit.mappings.mapping import CompositeMapping
 from rabbit.param_models.helpers import load_model
 
+from .test_chisq_data_variances import _driver
 from .test_sparse_fit import make_options, make_test_tensor
 
 
@@ -22,7 +24,7 @@ class QuadraticProfile:
         self.sigma = sigma
         self.minimum = minimum
 
-    def profiled_nll_at_poi(self, param, value, fun=None):
+    def profiled_nll_at_poi(self, param, value, mapping=None):
         return self.minimum + 0.5 * ((value - self.best) / self.sigma) ** 2
 
 
@@ -122,7 +124,7 @@ def test_profile_holds_the_mapped_yield_while_the_background_floats(tmp_path):
 
     mapping = load_mapping("Select", indata, "ch0")
     target = 40.0
-    mapped = f.profiled_nll_at_poi("sig", target, fun=mapping.compute_flat)
+    mapped = f.profiled_nll_at_poi("sig", target, mapping=mapping)
     expected = target - count - count * np.log(target / count)
     assert mapped - nll_min == pytest.approx(expected, rel=1e-6)
 
@@ -130,6 +132,29 @@ def test_profile_holds_the_mapped_yield_while_the_background_floats(tmp_path):
     # and improve the NLL by moving the prediction away from 40 events.
     fixed_mu = f.profiled_nll_at_poi("sig", (target - bkg) / sig)
     assert nll_min < fixed_mu < mapped - 0.1
+
+    # Selecting just the signal measures s*mu, even though the same channel
+    # contains a larger background. This constraint is equivalent to fixing mu.
+    signal = load_mapping("Select", indata, "ch0", "sig")
+    selected = f.profiled_nll_at_poi("sig", target - bkg, mapping=signal)
+    assert selected - nll_min == pytest.approx(fixed_mu - nll_min, rel=1e-6)
+
+    # Poisson information fixes the total variance to n. Inferring the signal
+    # alone adds the independent log-normal background uncertainty in quadrature.
+    driver = _driver("rabbit_limit")
+    driver._postfit_cov(f)
+    np.testing.assert_allclose(driver._estimate(f, 0, mapping), [count, np.sqrt(count)])
+    np.testing.assert_allclose(
+        driver._estimate(f, 0, signal),
+        [sig, np.sqrt(count + (bkg * np.log(1.25)) ** 2)],
+        rtol=1e-6,
+    )
+    # A mixed composite still supplies the process-resolved yields to its
+    # signal selection after evaluating the inclusive mapping.
+    value, _ = f.expected_events(
+        CompositeMapping([mapping, signal]), compute_variance=False
+    )
+    np.testing.assert_allclose(value, [count, sig])
 
 
 def test_counting_experiment_cli(tmp_path):
@@ -192,3 +217,43 @@ def test_counting_experiment_cli(tmp_path):
         mu_exp = expected.values()[0, i, :]
         z = norm.ppf(quantiles) - norm.ppf(alpha * quantiles)
         np.testing.assert_allclose(q(mu_exp, bkg), z**2, rtol=1e-4)
+
+
+def test_untested_signal_strength_profiles_through_zero(tmp_path):
+    # The second signal can fit the second bin exactly, including as the
+    # tested signal increases. Its best-fit strength is then negative.
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([hist.axis.Integer(0, 2, name="bin")], "ch0")
+    writer.add_data(np.array([30.0, 20.0]), "ch0")
+    writer.add_process(np.array([25.0, 30.0]), "bkg", "ch0")
+    writer.add_process(np.array([5.0, 2.0]), "tested", "ch0", signal=True)
+    writer.add_process(np.array([0.0, 4.0]), "other", "ch0", signal=True)
+    writer.write(outfolder=str(tmp_path), outfilename="two_signals")
+
+    driver = Path(__file__).resolve().parents[1] / "bin" / "rabbit_limit.py"
+    subprocess.run(
+        [
+            sys.executable,
+            str(driver),
+            str(tmp_path / "two_signals.hdf5"),
+            "-o",
+            str(tmp_path),
+            "-t",
+            "0",
+            "--unblind",
+            "--asymptoticLimits",
+            "tested",
+            "--modes",
+            "likelihood",
+            "--noBinByBinStat",
+        ],
+        check=True,
+    )
+    result = io_tools.get_fitresult(str(tmp_path / "limits.hdf5"))
+    mu = result["likelihood_asymptoticLimits_observed"].get().values().item()
+    # Only the first bin contributes to either profile likelihood ratio.
+    mean = 25 + 5 * mu
+    q_obs = 2 * (mean - 30 - 30 * np.log(mean / 30))
+    q_asimov = 2 * (mean - 25 - 25 * np.log(mean / 25))
+    cls = norm.sf(np.sqrt(q_obs)) / norm.cdf(np.sqrt(q_asimov) - np.sqrt(q_obs))
+    assert cls == pytest.approx(0.05, rel=1e-4)

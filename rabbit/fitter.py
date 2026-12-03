@@ -55,10 +55,10 @@ CONTOUR_HESS_MODES = ("exact", "hvp", "frozen", "bfgs", "sr1")
 class _LimitMappingConstraint(Constraints):
     """Hold a scalar mapping of the profiled yields at a tested limit value."""
 
-    def __init__(self, fitter, fun, target):
+    def __init__(self, fitter, mapping, target):
         super().__init__(fitter.indata)
         self.fitter = fitter
-        self.fun = fun
+        self.mapping = mapping
         self.target = target
         self.labels = ["limit mapping"]
         self.lower = self.upper = [0.0]
@@ -68,7 +68,8 @@ class _LimitMappingConstraint(Constraints):
         self.scale = abs(current - target) or 1.0
 
     def _prediction(self):
-        return tf.reshape(self.fitter._compute_expected(self.fun, profile=True), [])
+        value, _ = self.fitter.expected_events(self.mapping, compute_variance=False)
+        return tf.reshape(value, [])
 
     def values(self, x):
         return tf.reshape((self._prediction() - self.target) / self.scale, [1])
@@ -4884,6 +4885,23 @@ class Fitter:
         ]
         return tf.add_n(penalties)
 
+    def center_asimov_external_terms(self):
+        """Place the Asimov auxiliary likelihoods at this generating point.
+
+        In the quadratic approximation their expected score vanishes at the
+        generating parameters and their curvature stays H. A pure linear term
+        contributes no expected information. MC-stat de-biasing terms are
+        correction terms, handled separately by set_mcstat_asimov().
+        """
+        if not self.external_terms:
+            return
+        self.external_terms = [
+            dict(term, center=tf.gather(self.x, term["indices"]), grad=None, const=0.0)
+            for term in self.external_terms
+        ]
+        # The conditional data fit may already have traced the observed terms.
+        self._retrace_tf_functions()
+
     def _raw_coordinates_with_freezes(self, x):
         """Keep raw-coordinate penalties constant along every frozen direction.
 
@@ -6838,12 +6856,22 @@ class Fitter:
 
         return intervals, params_values
 
-    def profiled_nll_at_poi(self, param, value, fun=None):
+    def valid_limit_means(self, means=None):
+        """Empty Poisson bins still require finite, nonnegative expectations."""
+        if self.chisqFit or self.covarianceFit:
+            return True
+        if means is None:
+            means = self.expected_yield(profile=True)
+        return bool(tf.reduce_all(tf.math.is_finite(means) & (means >= 0)))
+
+    def profiled_nll_at_poi(self, param, value, mapping=None):
         """Profile the reduced NLL at a parameter value or scalar mapping.
 
         A signal strength is in reported signal-strength units, including for
         a POI stored as its square root. With a mapping the equality is on the
         observable itself, so every floating parameter can contribute to it.
+        The tested parameter must be unblinded. For a general mapping every
+        parameter must be unblinded since its dependencies are unknown.
         """
         indices = np.flatnonzero(self.parms.astype(str) == param)
         if len(indices) != 1:
@@ -6851,6 +6879,11 @@ class Fitter:
         idx = indices.item()
         if idx in self.frozen_indices:
             raise ValueError(f"Cannot set a limit on frozen parameter {param!r}")
+        blinded = self.blinding.blinded_parameter_mask()
+        if np.any(blinded if mapping is not None else blinded[idx]):
+            raise ValueError(
+                "A physical likelihood profile requires an unblinded target"
+            )
 
         xbest = self.x.numpy()
         # Conditional fits share the model and its compiled likelihood with
@@ -6872,7 +6905,7 @@ class Fitter:
         try:
             self.snapshot_file = sibling_snapshot_path(self.snapshot_file, "limit")
             self.minimizer_result = None
-            if fun is None:
+            if mapping is None:
                 xval = xbest.copy()
                 if (
                     idx < self.param_model.npoi
@@ -6886,8 +6919,8 @@ class Fitter:
                 self.frozen_params = [*self.frozen_params, self.parms[idx]]
                 self.update_frozen_params()
             else:
-                mapping = _LimitMappingConstraint(self, fun, value)
-                self.constraints = [*self.constraints, mapping]
+                constraint = _LimitMappingConstraint(self, mapping, value)
+                self.constraints = [*self.constraints, constraint]
                 self.minimizer_method = "trust-constr"
                 if self.minimizer_gtol is None:
                     self.minimizer_gtol = 1e-8
@@ -6925,6 +6958,10 @@ class Fitter:
                         raise RuntimeError(
                             f"Conditional fit at {param} = {value} has EDM {edm}"
                         )
+            if not self.valid_limit_means():
+                raise ValueError(
+                    f"Invalid Poisson expectation while profiling {param} at {value}"
+                )
             nll = float(self.reduced_nll().numpy())
             if not np.isfinite(nll):
                 raise ValueError(f"Nonfinite conditional NLL for {param} at {value}")

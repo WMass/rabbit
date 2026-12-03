@@ -58,8 +58,8 @@ def _validate_factors(*factors):
         raise ValueError("Profile calibration factors must be finite and positive")
 
 
-def _profile_q(fitter, nll_min, param, mu, fun, factor):
-    nll = fitter.profiled_nll_at_poi(param, mu, fun=fun)
+def _profile_q(fitter, nll_min, param, mu, mapping, factor):
+    nll = fitter.profiled_nll_at_poi(param, mu, mapping=mapping)
     difference = nll - nll_min
     if difference < -1e-4:
         raise ValueError(
@@ -69,7 +69,7 @@ def _profile_q(fitter, nll_min, param, mu, fun, factor):
 
 
 def compute_expected_likelihood_limit(
-    fitter, nll_min, param, cl_s, cl_b, *, mu0, sigma, fun=None, contour_factor=1.0
+    fitter, nll_min, param, cl_s, cl_b, *, mu0, sigma, mapping=None, contour_factor=1.0
 ):
     """Find the upper Asimov profile crossing for background quantile cl_b."""
     _validate_threshold(cl_s)
@@ -81,7 +81,7 @@ def compute_expected_likelihood_limit(
     def residual(mu):
         if mu == mu0:
             return sqrt_target**2
-        q = _profile_q(fitter, nll_min, param, mu, fun, contour_factor)
+        q = _profile_q(fitter, nll_min, param, mu, mapping, contour_factor)
         return sqrt_target**2 - q
 
     return _upper_crossing(residual, mu0, sigma, r_init=mu0 + sigma * sqrt_target)
@@ -98,7 +98,7 @@ def compute_likelihood_limit(
     muhat,
     sigma,
     mu0=0.0,
-    fun=None,
+    mapping=None,
     r_init=None,
     contour_factor=1.0,
     contour_factor_asimov=1.0,
@@ -117,19 +117,19 @@ def compute_likelihood_limit(
     lower = max(mu0, muhat)
     ref = nllvalreduced
     if muhat < mu0:
-        ref = fitter.profiled_nll_at_poi(param, mu0, fun=fun)
+        ref = fitter.profiled_nll_at_poi(param, mu0, mapping=mapping)
 
     def residual(mu):
         qmu = qa = 0.0
         if mu > lower:
-            qmu = _profile_q(fitter, ref, param, mu, fun, contour_factor)
+            qmu = _profile_q(fitter, ref, param, mu, mapping, contour_factor)
         if mu > mu0:
             qa = _profile_q(
                 fitter_asimov,
                 nllvalreduced_asimov,
                 param,
                 mu,
-                fun,
+                mapping,
                 contour_factor_asimov,
             )
         return _log_cls(qmu, qa) - log_alpha

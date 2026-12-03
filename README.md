@@ -233,17 +233,30 @@ The limit CLI always enables `--allowNegativeParam` and uses linear
 signal-strength coordinates because the derivative of the squared
 parametrization vanishes at zero. This permits negative unconditional estimates
 while retaining the background hypothesis as the lower bound on the upper limit.
-Custom parameter models must honor this choice for a tested POI. Python callers of `Fitter.profiled_nll_at_poi` can also profile
-a square-root-stored POI by supplying the physical signal strength.
+This setting applies to every signal strength in the model. Untested floating
+strengths can consequently go negative while profiling and can absorb a
+contribution from the tested signal in a shared bin. To hold an untested
+signal at a specified strength, use `--expectSignal other 1 --freezeParameters other`.
+Custom parameter models must honor the linear-storage choice for a tested POI.
+Python callers of `Fitter.profiled_nll_at_poi` can also profile a
+square-root-stored POI by supplying the physical signal strength. Direct
+physical profiles require the tested parameter to be unblinded.
 With multiple tested parameters, the common Asimov dataset sets all of them
 to zero, and each limit profiles the other floating parameters.
 
 For observed limits, the background-only fit determines the nuisance values
-used to generate Asimov counts and Gaussian and bin-by-bin constraint centers.
+used to generate Asimov counts and auxiliary measurements. Gaussian,
+bin-by-bin, and external quadratic constraints are centered on this point.
+Each external quadratic retains its input Hessian, including correlations.
 For expected-only runs, these come from the model defaults. A supplied
 chi-square data variance is retained for the Asimov measurement.
 `--modes gaussian` uses quadratic profiles with the observed and Asimov
-postfit standard errors. `--modes likelihood` uses numerical profiles.
+postfit standard errors. When the signal-sensitive bins are empty and the
+data cannot determine an unrestricted Gaussian error, rabbit checks that the
+observed profile rises from the physical boundary. The likelihood limit then
+uses the conditional NLL at the boundary. The Gaussian approximation uses
+the observed profile slope there and the background Asimov variance.
+`--modes likelihood` uses numerical profiles.
 Both modes use asymptotic tail probabilities. MC-stat de-biased fits apply
 rabbit's curvature-to-sandwich variance correction separately for each dataset.
 
@@ -252,6 +265,8 @@ the parameter that defines the background hypothesis with `--asymptoticLimits`.
 The fit constrains the mapped yield directly, with bin-by-bin parameters
 evaluated at their analytically profiled values. The reported limit is in yield
 units and uses the background prediction of that mapping as its lower boundary.
+A process selection such as `-m Select ch0 sig` limits the signal yield in
+a one-bin channel, while `-m Select ch0` limits its total yield.
 Observed mapped limits require unblinding all blinded parameters.
 
 The output file `limits.hdf5` contains `{mode}_asymptoticLimits_expected`

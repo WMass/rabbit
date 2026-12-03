@@ -69,25 +69,19 @@ def _postfit_cov(fitter):
     return edmval
 
 
-def _mcstat_contour_factor(fitter, idx=None, fun=None):
+def _mcstat_contour_factor(fitter, idx=None, mapping=None):
     """Adjustment of the likelihood-contour level for an MC-stat de-biased fit:
     the profile of the de-biased objective reaches q at q / factor, factor =
-    curvature / reported variance of the parameter (idx) or of the mapping
-    output (fun). 1 for an ordinary fit."""
+    curvature / reported variance of the parameter (idx) or of the scalar
+    mapping output. 1 for an ordinary fit."""
     if not fitter.mcstat_scan_needs_adjustment():
         return 1.0
-    if fun is None:
+    if mapping is None:
         return float(fitter.mcstat_scan_adjustment([idx], [[1.0]])[0])
 
     def variance():
-        return fitter.expected_with_variance(
-            fun,
-            profile=True,
-            compute_cov=False,
-            compute_global_impacts=False,
-            need_observables=True,
-            inclusive=True,
-        )[1].numpy()[0]
+        _, aux = fitter.expected_events(mapping)
+        return aux[0].numpy().item()
 
     var_reported = variance()
     cov = fitter.cov.numpy()
@@ -99,16 +93,102 @@ def _mcstat_contour_factor(fitter, idx=None, fun=None):
     return float(var_curv / var_reported)
 
 
-def _estimate(fit, idx, fun):
+def _estimate(fit, idx, mapping):
     """Best fit and standard error in the units of the reported limit."""
-    if fun is None:
+    if mapping is None:
         return float(fit.get_x()[idx]), np.sqrt(float(fit.cov[idx, idx]))
-    value, variance, *_ = fit.expected_with_variance(fun, profile=True)
+    value, aux = fit.expected_events(mapping)
     if value.numpy().size != 1:
         raise ValueError(
             "An upper limit requires a mapping with exactly one output bin"
         )
-    return value.numpy().item(), np.sqrt(variance.numpy().item())
+    return value.numpy().item(), np.sqrt(aux[0].numpy().item())
+
+
+def _empty_signal_bins(fit, null_point, indices, scales):
+    """Does each target change only empty bins and lack observed curvature?"""
+    original = fit.x.numpy()
+    fit.x.assign(null_point)
+    try:
+        populated = fit.nobs.numpy() > 0
+        nominal = fit._expected_yield_noBBB().numpy()
+        for idx, scale in zip(indices, scales):
+            shifted = null_point.copy()
+            shifted[idx] += scale
+            fit.x.assign(shifted)
+            delta = fit._expected_yield_noBBB().numpy() - nominal
+            if not np.any(delta[~populated]) or np.any(delta[populated]):
+                return False
+        fit.x.assign(null_point)
+        _, grad, hess = fit.loss_val_grad_hess()
+        # Test the directions actually requested. An indefinite nuisance
+        # block at the null says nothing about the signal reference.
+        curvature = tf.gather(tf.linalg.diag_part(hess), indices).numpy()
+        return np.all(grad.numpy()[indices] >= 0) and np.all(
+            curvature * scales**2 <= 1e-10
+        )
+    finally:
+        fit.x.assign(original)
+
+
+def _boundary_reference(fit, key, mu0, sigma, mapping):
+    """Conditional NLL and its right-hand derivative at the physical null."""
+
+    def profile(mu):
+        return fit.profiled_nll_at_poi(key, mu, mapping=mapping)
+
+    # Estimate the profile score after profiling every nuisance. Right-hand
+    # differences keep all three points inside the tested domain.
+    h = 0.01 * sigma
+    ref = profile(mu0)
+    d1 = profile(mu0 + h) - ref
+    d2 = profile(mu0 + 2 * h) - ref
+    score = (4 * d1 - d2) / (2 * h)
+    if not np.isfinite(score) or score < 0 or min(d1, d2) < 0:
+        return None
+    return ref, score
+
+
+def _fit_observed(fit, asimov, keys, indices, mapping):
+    """Return conditional references when an unrestricted Poisson fit is invalid."""
+    null_point = asimov.x.numpy()
+
+    def boundary_references():
+        original = fit.x.numpy()
+        fit.x.assign(null_point)
+        try:
+            refs = {}
+            for key, idx in zip(keys, indices):
+                mu0, sigma = _estimate(asimov, idx, mapping)
+                ref = _boundary_reference(fit, key, mu0, sigma, mapping)
+                if ref is None:
+                    return None
+                refs[key] = ref
+            return refs
+        finally:
+            fit.x.assign(original)
+
+    empty_poisson = (
+        not fit.chisqFit and not fit.covarianceFit and np.any(fit.nobs.numpy() == 0)
+    )
+    if empty_poisson:
+        scales = np.sqrt([float(asimov.cov[idx, idx]) for idx in indices])
+        if _empty_signal_bins(fit, null_point, indices, scales):
+            refs = boundary_references()
+            if refs is not None:
+                fit.x.assign(null_point)
+                return refs
+
+    fit.minimize()
+    if not fit.valid_limit_means():
+        if empty_poisson:
+            refs = boundary_references()
+            if refs is not None:
+                fit.x.assign(null_point)
+                return refs
+        raise ValueError("Invalid Poisson expectation in the observed limit fit")
+    _postfit_cov(fit)
+    return {}
 
 
 def do_asymptotic_limits(
@@ -150,12 +230,20 @@ def do_asymptotic_limits(
     fitter_asimov.x0.assign(
         tf.where(fitter_asimov.cw > 0, fitter_asimov.get_x(), fitter_asimov.x0)
     )
-    fitter_asimov.set_nobs(fitter_asimov.expected_yield(), data_variances)
+    null_yields = fitter_asimov.expected_yield()
+    if not fitter_asimov.valid_limit_means(null_yields):
+        raise ValueError(
+            "Invalid Poisson expectation in the background-only Asimov model"
+        )
+    fitter_asimov.set_nobs(null_yields, data_variances)
+    fitter_asimov.center_asimov_external_terms()
     fitter_asimov.set_mcstat_asimov(True)
     _postfit_cov(fitter_asimov)
-    if fit_data:
-        fitter.minimize()
-        _postfit_cov(fitter)
+    boundary = (
+        _fit_observed(fitter, fitter_asimov, args.asymptoticLimits, indices, mapping)
+        if fit_data
+        else {}
+    )
 
     clb_list = np.array([0.025, 0.16, 0.5, 0.84, 0.975])
     shape = (len(indices), len(args.levels))
@@ -163,19 +251,35 @@ def do_asymptotic_limits(
     limits_obs = np.full(shape, np.nan)
     limits_nll = np.full_like(limits, np.nan)
     limits_nll_obs = np.full_like(limits_obs, np.nan)
-    fun = mapping.compute_flat if mapping is not None else None
     for i, (key, idx) in enumerate(zip(args.asymptoticLimits, indices)):
-        xbest, xerr = _estimate(fitter_asimov, idx, fun)
+        xbest, xerr = _estimate(fitter_asimov, idx, mapping)
         if not np.isfinite(xerr) or xerr <= 0:
             raise ValueError(f"No finite positive Asimov uncertainty for {key}")
-        if fit_data:
-            xobs, xobs_err = _estimate(fitter, idx, fun)
+        if fit_data and key not in boundary:
+            xobs, xobs_err = _estimate(fitter, idx, mapping)
+            muhat = xobs
+            nll_obs = float(fitter.reduced_nll())
+        elif fit_data:
+            nll_obs, score = boundary[key]
+            muhat = xbest
+            # The observed Hessian cannot supply a Gaussian uncertainty here.
+            # Use the local score and background expected information instead.
+            xobs_err = xerr
+            factor = _mcstat_contour_factor(fitter_asimov, idx, mapping)
+            xobs = xbest - score * factor * xerr**2
+            logger.warning(
+                f"Using the physical boundary for the observed {key} profile "
+                "and the background expected information for its Gaussian limit"
+            )
         if "likelihood" in args.modes:
             nll_asimov = float(fitter_asimov.reduced_nll())
-            factor_asimov = _mcstat_contour_factor(fitter_asimov, idx, fun)
+            factor_asimov = _mcstat_contour_factor(fitter_asimov, idx, mapping)
             if fit_data:
-                nll_obs = float(fitter.reduced_nll())
-                factor_obs = _mcstat_contour_factor(fitter, idx, fun)
+                factor_obs = (
+                    _mcstat_contour_factor(fitter, idx, mapping)
+                    if key not in boundary
+                    else factor_asimov
+                )
 
         for j, cl_s in enumerate(args.levels):
             for k, cl_b in enumerate(clb_list):
@@ -193,7 +297,7 @@ def do_asymptotic_limits(
                             cl_b,
                             mu0=xbest,
                             sigma=xerr,
-                            fun=fun,
+                            mapping=mapping,
                             contour_factor=factor_asimov,
                         )
                     )
@@ -210,10 +314,10 @@ def do_asymptotic_limits(
                     nll_asimov,
                     key,
                     cl_s,
-                    muhat=xobs,
+                    muhat=muhat,
                     mu0=xbest,
                     sigma=xerr,
-                    fun=fun,
+                    mapping=mapping,
                     contour_factor=factor_obs,
                     contour_factor_asimov=factor_asimov,
                 )
@@ -315,15 +419,9 @@ def main():
     if any(blinded_fits):
         # An observed limit in physical units would reveal a blinded result.
         # A general mapping may depend on any of the blinded coordinates.
-        offsets = np.concatenate(
-            [
-                ifitter.blinding.values_poi_add,
-                np.zeros(param_model.npou),
-                ifitter.blinding.values_theta,
-            ]
-        )
+        blinded = ifitter.blinding.blinded_parameter_mask(armed=False)
         tested = np.isin(ifitter.parms.astype(str), args.asymptoticLimits)
-        if np.any(offsets if args.mapping else offsets[tested]):
+        if np.any(blinded if args.mapping else blinded[tested]):
             raise ValueError(
                 "Observed-data limits require unblinding the tested parameters "
                 "(all parameters for a mapping). Use --unblind or request "
