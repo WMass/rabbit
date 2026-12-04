@@ -146,6 +146,7 @@ Its variance is fixed at the nominal process composition. With `--binByBinStatDy
 The Barlow-Beeston-full method can be used by specifying `--binByBinStatMode full` which introduces implicit nuisance parameters for each process and each template bin.
 By default these nuisance parameters are multiplied to the expected events and follow a gamma distribution for the probability density.
 Gaussian uncertainties can also be used with `--binByBinStatType normal-additive` for an additive scaling or `--binByBinStatType normal-multiplicative` for a multiplicative scaling.
+Inputs with beta variations (`TensorWriter.add_beta_variations`, MC-stat correlations from the bins of an unmasked channel to a masked one, e.g. the gen-level yields of an unfolding) need `--binByBinStatMode full` with `--binByBinStatType gamma` or `normal-multiplicative`; the fit stops with an error otherwise (these correlations used to be dropped silently, e.g. in the default lite mode).
 In the case of `--binByBinStatMode full` and `--binByBinStatType gamma` no analytic solution is available and in each bin a 1D minimization is performed using Newton's method which can significantly increase the time required in the fit. 
 
 ### Chi-square fits

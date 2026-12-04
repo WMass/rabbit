@@ -1804,10 +1804,29 @@ class TensorWriter:
         process,
         source_channel,
         dest_channel,
+        subtract_variance=False,
     ):
         """
-        Adds a template variation in the destination channel that is correlated with the beta variation in the source channel for a given process
-        h: must be a histogram with the axes of the source channel and destiation channel.
+        Adds a template variation in the destination channel that is correlated with
+        the beta variation in the source channel for a given process.
+
+        The destination yield of the process moves by sum_j h[i, j] * theta_j, with
+        theta_j = sqrt(kstat_j) * (beta_j - 1) the pull of the MC-stat parameter of
+        bin j of the source channel. h[i, j] is therefore the shift of destination
+        bin i for a one-sigma MC-stat fluctuation of source bin j; for a destination
+        yield made of the same MC events as the source, this is
+        Cov(dest_i, source_j) / sigma_j. Only applied with --binByBinStatMode full
+        (rabbit_fit raises an error otherwise).
+
+        h: histogram with the axes of the source channel and the destination
+            channel. Flow bins of the source axes are dropped (the source channel,
+            not being masked, has none); those of the destination axes are kept if
+            the destination channel has flow.
+        subtract_variance: if True, subtract the variance these variations carry,
+            sum_j h[i, j]^2, from the variance of the process in the destination
+            channel, so that its own MC-stat parameter only carries the remaining,
+            uncorrelated part and the total variance is preserved. The process must
+            then have been added to the destination channel with its full variance.
         """
         if self.sparse:
             raise NotImplementedError("Sparse implementation not yet implemented")
@@ -1840,9 +1859,63 @@ class TensorWriter:
                     f"Axis {a.name} not found in histogram h with {h.axes.name}"
                 )
 
+        if self.channels[source_channel]["masked"]:
+            raise RuntimeError(
+                f"Beta variations need an unmasked source channel, {source_channel} is masked"
+            )
+        if process in self.dict_beta_variations[dest_channel].get(source_channel, {}):
+            raise RuntimeError(
+                f"Beta variations of {process} from {source_channel} to {dest_channel} "
+                "were already added"
+            )
+
         flow = self.channels[dest_channel]["flow"]
-        variation = h.project(*dest_axes_names, *source_axes_names).values(flow=flow)
+        hproj = h.project(*dest_axes_names, *source_axes_names)
+        variation = hproj.values(flow=True)
+        # keep the flow bins of the destination axes only if the destination channel
+        # has flow, drop those of the source axes
+        slices = []
+        for i, ax in enumerate(hproj.axes):
+            under = 1 if ax.traits.underflow else 0
+            if i < len(dest_axes_names) and flow:
+                slices.append(slice(None))
+            else:
+                slices.append(slice(under, under + ax.size))
+        variation = variation[tuple(slices)]
         variation = variation.reshape((*norm.shape, -1))
+
+        if variation.shape[-1] != self.nbinschan[source_channel]:
+            raise RuntimeError(
+                f"Beta variations have {variation.shape[-1]} source bins, but channel "
+                f"{source_channel} has {self.nbinschan[source_channel]}"
+            )
+        if not np.all(np.isfinite(variation)):
+            raise RuntimeError(
+                f"{np.sum(~np.isfinite(variation))} NaN or Inf values in the beta "
+                f"variations of {process} from {source_channel} to {dest_channel}"
+            )
+
+        if subtract_variance:
+            sumw2 = self.dict_sumw2[dest_channel][process]
+            explained = np.sum(np.square(variation, dtype=np.float64), axis=-1)
+            remaining = sumw2 - explained
+            # by Cauchy-Schwarz the correlated part can not exceed the total variance,
+            # up to weights that vary within a bin; where gen and reco bins coincide
+            # the two are equal, and round-off leaves either sign: within a relative
+            # tolerance the remaining variance is 0
+            tol = 1e-9 * np.abs(sumw2)
+            remaining = np.where(np.abs(remaining) <= tol, 0.0, remaining)
+            negative = remaining < 0
+            if np.any(negative):
+                with np.errstate(divide="ignore"):  # inf for no variance at all
+                    excess = explained[negative] / sumw2[negative] - 1.0
+                logger.warning(
+                    f"Beta variations of {process} in {dest_channel} exceed its variance "
+                    f"in {np.sum(negative)} bin(s) (by up to {np.max(excess):.3g} of "
+                    "it), set its remaining variance there to 0"
+                )
+                remaining = np.where(negative, 0.0, remaining)
+            self.dict_sumw2[dest_channel][process] = remaining.astype(sumw2.dtype)
 
         if source_channel not in self.dict_beta_variations[dest_channel].keys():
             self.dict_beta_variations[dest_channel][source_channel] = {}
