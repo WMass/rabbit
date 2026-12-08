@@ -169,6 +169,7 @@ class Fitter:
         self, indata, param_model, options, globalImpactsFromJVP=True, do_blinding=False
     ):
         self.indata = indata
+        self._score_basis_cache = {}
 
         self.earlyStopping = options.earlyStopping
         self.stallRelTol = getattr(options, "stallRelTol", 0.0)
@@ -4524,7 +4525,8 @@ class Fitter:
         point, with the bin-by-bin stat parameters at their profiled values.
 
         res: the postfit residuals of the mapping fun; res_n: their derivative
-        with respect to the observations at fixed parameters; score_x0, score_n:
+        with respect to the observations at fixed parameters; score: the
+        likelihood gradient at this point for the stationarity check; score_x0, score_n:
         the derivatives of the parameters' scores with respect to the constraint
         centres and the observations; var_n: the variance of the observations
         (the prediction for a Poisson likelihood, the chi2 variances).
@@ -4555,6 +4557,7 @@ class Fitter:
             with tf.GradientTape() as t1:
                 val = self._nll_fixed_beta(beta)
             score = t1.gradient(val, self.x)
+        terms["score"] = score
         terms["score_x0"], terms["score_n"] = t2.jacobian(
             score, [self.x0, self.nobs], unconnected_gradients="zero"
         )
@@ -4569,6 +4572,7 @@ class Fitter:
                         val = self._nll_fixed_beta(beta)
                     score_beta = t1.gradient(val, beta)
                 score_beta_n = t2.jacobian(score_beta, self.nobs)
+                terms["score_beta"] = score_beta
             else:
                 # the score of a bin's parameters depends on that bin's
                 # observation only: one forward pass gives each derivative
@@ -4633,7 +4637,9 @@ class Fitter:
         by them (q infinite for an interior beta with zero constraint curvature).
         A beta pinned to its lower bound contributes zero to q.
         With a data covariance they see all observations, and are projected out
-        with the parameters (dense_beta).
+        with the parameters (dense_beta). The projection requires a stationary
+        point of this likelihood, including when parameters were loaded from
+        another fit. The score in the Fisher metric checks this condition.
         """
         t = {k: np.asarray(v) for k, v in terms.items()}
         res, res_n = t["res"], t["res_n"]
@@ -4661,8 +4667,12 @@ class Fitter:
             def white(a):
                 return a * sd
 
-        blocks_b = [np.zeros((res.size, k_x0.shape[1])), white(res_n)]
+        white_res_n = white(res_n)
+        # Keep the variance before either the per-bin or dense projection.
+        reference_variance = np.einsum("ij,ij->i", white_res_n, white_res_n)
+        blocks_b = [np.zeros((res.size, k_x0.shape[1])), white_res_n]
         blocks_k = [k_x0, white(k_n)]
+        score = t["score"][fl]
         scores_beta = None
         if self.bbstat.enabled:
             kb = t["score_beta_n"]
@@ -4674,6 +4684,7 @@ class Fitter:
                 curv = curv.reshape(-1)
                 seen = np.any(kb != 0, axis=1)
                 kb, curv = kb[seen], curv[seen]
+                score = np.concatenate([score, t["score_beta"].reshape(-1)[seen]])
                 scores_beta = np.concatenate(
                     [
                         np.zeros((kb.shape[0], k_x0.shape[1])),
@@ -4703,7 +4714,8 @@ class Fitter:
         k = np.concatenate(blocks_k, axis=1)
         if scores_beta is not None:
             k = np.concatenate([k, scores_beta], axis=0)
-        return res, covariance_outside_scores(b, k)
+        cov = covariance_outside_scores(b, k, score, cache=self._score_basis_cache)
+        return res, cov, reference_variance
 
     def residuals(self, fun, fun_data=None, profile=False):
         """Residuals (prediction - data) of a mapping and their covariance.
@@ -4716,6 +4728,10 @@ class Fitter:
         restricted response) -- it is propagated through the fit's covariance,
         whose rank then also counts the directions the fit absorbs.
         """
+        res, cov, _ = self._residuals_with_reference(fun, fun_data, profile)
+        return res, cov
+
+    def _residuals_with_reference(self, fun, fun_data, profile):
         if profile:
             reason = self._fit_response_unsupported()
             if reason is None:
@@ -4726,13 +4742,14 @@ class Fitter:
                 "directions the fit absorbs as well."
             )
         res, cov = self._residual_terms(fun, fun_data, profile)
-        return res.numpy(), cov.numpy()
+        return res.numpy(), cov.numpy(), None
 
     def chi2(self, fun, fun_data=None, ndf_reduction=0, profile=False):
         """chi2 of the residuals of a mapping and its ndf, the rank of their
         covariance (see chi2_pseudo_inverse and residuals)."""
+        res, cov, reference = self._residuals_with_reference(fun, fun_data, profile)
         return chi2_pseudo_inverse(
-            *self.residuals(fun, fun_data, profile), ndf_reduction
+            res, cov, ndf_reduction, reference_variance=reference
         )
 
     def expected_events(

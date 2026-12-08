@@ -150,10 +150,11 @@ def test_bin_by_bin_stat_modes_and_types(tensors, variant):
     np.testing.assert_allclose(chi2, dnll2, rtol=1e-2)
     if f.bbstat.enabled:
         fun = mh.load_mapping("BaseMapping", f.indata).compute_flat
-        _, cov = f._fit_response_covariance(f._fit_response_terms(fun))
-        _, cov_dense = f._fit_response_covariance(
+        _, cov, reference = f._fit_response_covariance(f._fit_response_terms(fun))
+        _, cov_dense, reference_dense = f._fit_response_covariance(
             f._fit_response_terms(fun, dense_beta=True), dense_beta=True
         )
+        np.testing.assert_allclose(reference, reference_dense)
         np.testing.assert_allclose(cov, cov_dense, rtol=0, atol=1e-10 * cov.max())
 
 
@@ -240,6 +241,64 @@ def test_pearson():
         np.testing.assert_allclose(chi2, pearson(f), rtol=1e-9)
 
 
+def test_fully_absorbed_mappings(tmp_path, caplog):
+    # Two independent floating yields span both bins, and hence also the
+    # one-bin total. Nonorthogonal templates exercise roundoff in the SVD.
+    axis = hist.axis.Regular(2, 0, 2, name="x")
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([axis], "ch0")
+    h = hist.Hist(axis, storage=hist.storage.Double())
+    h.values()[...] = [30.0, 42.0]
+    writer.add_data(h, "ch0")
+    for name, values in [("signal1", [17.0, 6.0]), ("signal2", [10.0, 29.0])]:
+        template = h.copy()
+        template.values()[...] = values
+        writer.add_process(template, name, "ch0", signal=True)
+    writer.write(outfolder=str(tmp_path), outfilename="saturated")
+    f = fit(str(tmp_path / "saturated.hdf5"), noBinByBinStat=True)
+    assert f.nfreeparms == 2
+    with caplog.at_level(logging.WARNING):
+        for mapping in [("BaseMapping",), ("Project", "ch0")]:
+            assert postfit_chi2(f, mapping) == (0.0, 0)
+    assert not [r for r in caplog.records if "chi2:" in r.getMessage()]
+
+
+@pytest.mark.parametrize("sigma", [0.1, 10.0])
+def test_nonunit_parameter_prior(tmp_path, sigma):
+    """The fit response and propagation agree exactly in a linear Gaussian fit."""
+    path = write_tensor(str(tmp_path / "prior"), bkg_free=False)
+    indata = inputdata.FitInputData(path)
+    model = load_models([["Mu"]], indata, allowNegativeParam=True)
+    model.prior_sigmas = [sigma]
+    f = fitter.Fitter(indata, model, make_options(chisqFit=True, noBinByBinStat=True))
+    f.defaultassign()
+    f.set_nobs(indata.data_obs)
+    f.minimize()
+    with_covariance(f)
+
+    chi2, ndf = postfit_chi2(f)
+    expected, expected_ndf = propagated_chi2(f)
+    assert ndf == expected_ndf == indata.nbins
+    np.testing.assert_allclose(chi2, expected, rtol=1e-8)
+
+
+def test_postfit_chi2_rejects_an_off_minimum_point(tmp_path):
+    """An external fit point can carry tension along the POI score."""
+    path = write_tensor(str(tmp_path / "off_minimum"))
+    f = with_covariance(fit(path, noBinByBinStat=True))
+    best = f.x.numpy()
+    shifted = best.copy()
+    shifted[0] += 3 * np.sqrt(f.cov.numpy()[0, 0])
+    f.x.assign(shifted)
+    with pytest.raises(ValueError, match="minimum of this likelihood.*--noChi2"):
+        postfit_chi2(f)
+    # Loading the minimum of the same fit is valid even without a refit.
+    f.x.assign(best)
+    chi2, ndf = postfit_chi2(f)
+    assert ndf == 18
+    np.testing.assert_allclose(chi2, pearson(f), rtol=1e-9)
+
+
 def test_an_empty_bin(caplog):
     """The prediction, not the observation, is the variance: an empty bin keeps
     its degree of freedom."""
@@ -309,10 +368,10 @@ def test_pinned_gamma_preserves_data_variance(tmp_path, mode):
     fun = mh.load_mapping("BaseMapping", indata).compute_flat
     for dense in (False, True):
         terms = f._fit_response_terms(fun, dense_beta=dense)
-        res, cov = f._fit_response_covariance(terms, dense_beta=dense)
+        res, cov, reference = f._fit_response_covariance(terms, dense_beta=dense)
         np.testing.assert_allclose(res, [1.0])
         np.testing.assert_allclose(cov, [[10.0]])
-        chi2, ndf = chi2_pseudo_inverse(res, cov)
+        chi2, ndf = chi2_pseudo_inverse(res, cov, reference_variance=reference)
         assert ndf == 1
         np.testing.assert_allclose(chi2, 0.1)
 
