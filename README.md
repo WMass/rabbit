@@ -263,6 +263,14 @@ data cannot determine an unrestricted Gaussian error, rabbit checks that the
 observed profile rises from the physical boundary. The likelihood limit then
 uses the conditional NLL at the boundary. The Gaussian approximation uses
 the observed profile slope there and the background Asimov variance.
+For a model with several signal strengths, rabbit checks each floating strength
+separately. A strength that affects only independent empty bins and has zero
+observed curvature is held at zero while fitting the other strengths to data.
+Its own limit uses the boundary profile. The background Asimov scans still
+profile the other floating strengths, and strengths identified by the data
+can take negative values in the observed fit. If the empty bins are shared
+between signals, or a combination of strengths has singular curvature, rabbit
+reports the affected parameters.
 `--modes likelihood` uses numerical profiles.
 Both modes use asymptotic tail probabilities. MC-stat de-biased fits apply
 rabbit's curvature-to-sandwich variance correction separately for each dataset.

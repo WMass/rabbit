@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import copy
+from contextlib import contextmanager
 
 import tensorflow as tf
 
@@ -14,6 +15,7 @@ from scipy.stats import norm
 from rabbit import asymptotic_limits, fitter, inputdata, parsing, workspace
 from rabbit.mappings import helpers as mh
 from rabbit.param_models import helpers as ph
+from rabbit.param_models.param_model import Mu
 from rabbit.snapshot import sibling_snapshot_path
 
 from wums import output_tools, logging  # isort: skip
@@ -57,7 +59,8 @@ def _postfit_cov(fitter):
     an MC-stat de-biased fit the sandwich, with the curvature covariance kept
     for the adjusted likelihood contours (Fitter.mcstat_scan_adjustment)."""
     val, grad, hess = fitter.loss_val_grad_hess()
-    edmval, _, cov_curv, cov = fitter.mcstat_postfit_covariances(grad, hess)
+    edmval, bread, cov_curv, cov = fitter.mcstat_postfit_covariances(grad, hess)
+    fitter.check_limit_covariance(bread, cov_curv)
     if not 0 <= float(edmval) <= 1e-4:
         raise RuntimeError(f"Limit reference fit is not stationary (EDM {edmval})")
     fitter.cov.assign(cov)
@@ -105,30 +108,224 @@ def _estimate(fit, idx, mapping):
     return value.numpy().item(), np.sqrt(aux[0].numpy().item())
 
 
-def _empty_signal_bins(fit, null_point, indices, scales):
-    """Does each target change only empty bins and lack observed curvature?"""
-    original = fit.x.numpy()
-    fit.x.assign(null_point)
+@contextmanager
+def _fixed(fit, indices):
+    """Temporarily fix exact parameter names, preserving the caller's mask."""
+    if not len(indices):
+        yield
+        return
+    saved = fit.frozen_params
     try:
-        populated = fit.nobs.numpy() > 0
-        nominal = fit._expected_yield_noBBB().numpy()
-        for idx, scale in zip(indices, scales):
-            shifted = null_point.copy()
-            shifted[idx] += scale
-            fit.x.assign(shifted)
-            delta = fit._expected_yield_noBBB().numpy() - nominal
-            if not np.any(delta[~populated]) or np.any(delta[populated]):
-                return False
-        fit.x.assign(null_point)
-        _, grad, hess = fit.loss_val_grad_hess()
-        # Test the directions actually requested. An indefinite nuisance
-        # block at the null says nothing about the signal reference.
-        curvature = tf.gather(tf.linalg.diag_part(hess), indices).numpy()
-        return np.all(grad.numpy()[indices] >= 0) and np.all(
-            curvature * scales**2 <= 1e-10
+        fit.frozen_params = [*saved, *fit.parms[list(indices)]]
+        fit.update_frozen_params()
+        yield
+    finally:
+        fit.frozen_params = saved
+        fit.update_frozen_params()
+
+
+def _bin_nuisances(fit, bins, candidates=None):
+    """Floating systematic indices touching these bins, in bounded chunks."""
+    data = fit.indata
+    shift = fit.param_model.nparams
+    if candidates is None:
+        candidates = {i for i in fit.floating_indices if i >= shift}
+    if not candidates or not np.any(bins):
+        return set()
+    found = set()
+    if data.sparse:
+        selected_bins = tf.constant(np.pad(bins, (0, data.nbinsmasked)))
+        entries = data.logk.indices
+        for start in range(0, entries.shape[0], 65536):
+            rows, columns = tf.unstack(entries[start : start + 65536], axis=1)
+            bin_ids = tf.gather(data.norm.indices, rows)[:, 0]
+            selected = tf.gather(selected_bins, bin_ids)
+            systs = tf.unique(tf.boolean_mask(columns, selected) % data.nsyst).y
+            found.update((systs.numpy() + shift).tolist())
+            if candidates <= found:
+                break
+    else:
+        # Bound the gather even when the selected bins span most of a large
+        # card. Reduce the logk coefficients on device before transferring.
+        rows = np.flatnonzero(bins)
+        chunk = max(1, 2**20 // int(np.prod(data.logk.shape[1:])))
+        for start in range(0, len(rows), chunk):
+            entries = tf.gather(data.logk, rows[start : start + chunk])
+            active = tf.reduce_any(tf.reshape(entries, [-1, data.nsyst]) != 0, axis=0)
+            found.update((np.flatnonzero(active.numpy()) + shift).tolist())
+            if candidates <= found:
+                break
+    return candidates & found
+
+
+def _mu_template_support(fit, candidates):
+    """Occupied unmasked bin indices and signs for independent Mu templates."""
+    data = fit.indata
+    support = {}
+    nonnegative = set()
+    if data.sparse:
+        # Group the nonzero signal entries once. Preserve their COO bin order
+        # within each process and avoid a dense bins-by-signals array.
+        rows, procs = tf.unstack(data.norm.indices, axis=1)
+        selected = (rows < data.nbins) & (procs < fit.param_model.npoi)
+        selected = selected & (data.norm.values != 0)
+        rows, procs = tf.boolean_mask(data.norm.indices, selected).numpy().T
+        values = tf.boolean_mask(data.norm.values, selected).numpy()
+        order = np.argsort(procs, kind="stable")
+        procs, rows, values = procs[order], rows[order], values[order]
+        for idx in candidates:
+            lo, hi = np.searchsorted(procs, [idx, idx + 1])
+            support[idx] = rows[lo:hi]
+            if np.all(values[lo:hi] >= 0):
+                nonnegative.add(idx)
+    else:
+        for idx in candidates:
+            values = data.norm[: data.nbins, idx].numpy()
+            support[idx] = np.flatnonzero(values)
+            if np.all(values >= 0):
+                nonnegative.add(idx)
+    return support, nonnegative
+
+
+def _empty_signal_boundaries(fit, tested, mapping):
+    """Classify zero-curvature signal directions separately at the data null."""
+    empty = fit.nobs.numpy() == 0
+    if fit.chisqFit or fit.covarianceFit or not np.any(empty):
+        return []
+    original = fit.x.numpy()
+    candidates = sorted(
+        set(fit.floating_indices).intersection(
+            set(range(fit.param_model.npoi)) | set(tested)
         )
+    )
+    support, nonnegative = {}, set()
+    try:
+        if type(fit.param_model) is Mu:
+            support, nonnegative = _mu_template_support(
+                fit, [idx for idx in candidates if idx < fit.param_model.npoi]
+            )
+        if len(support) != len(candidates):
+            nominal = fit._expected_yield_noBBB().numpy()
+            for idx in candidates:
+                if idx in support:
+                    continue
+                shifted = original.copy()
+                shifted[idx] += 1.0
+                fit.x.assign(shifted)
+                support[idx] = np.flatnonzero(
+                    fit._expected_yield_noBBB().numpy() != nominal
+                )
+        only_empty = [
+            i for i in candidates if support[i].size and np.all(empty[support[i]])
+        ]
+        if not only_empty:
+            return []
+        blinded = fit.blinding.blinded_parameter_mask()
+        point = original.copy()
+        # The data fit may have other, blinded POIs. Never translate their
+        # physical null into the reported fit coordinates.
+        for idx in only_empty:
+            if not blinded[idx]:
+                point[idx] = 0
+        fit.x.assign(point)
+        _, grad, hess = fit.loss_val_grad_hess()
+        diag = tf.linalg.diag_part(hess).numpy()
+        mean = fit._expected_yield_noBBB().numpy()
+        gamma_lite = (
+            type(fit.param_model) is Mu
+            and fit.param_model.allowNegativeParam
+            and fit.bbstat.enabled
+            and fit.bbstat.binByBinStatMode == "lite"
+            and fit.bbstat.binByBinStatType == "gamma"
+            and not fit.bbstat.dynamic
+            and not fit.mcstat_debias_active
+        )
+        pinned = []
+        for idx in only_empty:
+            shifted = point.copy()
+            shifted[idx] += 1.0
+            fit.x.assign(shifted)
+            signal = fit._expected_yield_noBBB().numpy() - mean
+            active = support[idx][mean[support[idx]] > 0]
+            information = np.sum(signal[active] ** 2 / mean[active])
+            flat = diag[idx] == 0 or (
+                np.isfinite(information)
+                and abs(diag[idx]) <= 100 * np.finfo(diag.dtype).eps * information
+            )
+            # Gamma-lite in an empty bin profiles to k*beta0*log(k+b+s*mu).
+            # Its strictly positive slope, despite its negative curvature,
+            # also gives a minimum at zero for a nonnegative signal template.
+            monotone_gamma = (
+                gamma_lite
+                and idx in nonnegative
+                and fit.cw[idx] == 0
+                and np.all(signal[support[idx]] >= 0)
+                and not any(
+                    idx in t["indices"].numpy()
+                    for t in fit.external_terms + fit.mcstat_terms
+                )
+            )
+            if (
+                np.isfinite(diag[idx])
+                and np.isfinite(grad[idx])
+                and grad[idx] >= 0
+                and (flat or (diag[idx] < 0 and monotone_gamma))
+            ):
+                pinned.append(idx)
     finally:
         fit.x.assign(original)
+
+    _check_empty_bin_independence(fit, pinned, support, tested, mapping)
+    return pinned
+
+
+def _check_empty_bin_independence(fit, pinned, support, tested, mapping):
+    """A boundary held in another target's profile must be identifiable separately."""
+    names = fit.parms.astype(str)
+    blinded = fit.blinding.blinded_parameter_mask()
+    for idx in pinned:
+        if blinded[idx]:
+            raise ValueError(f"Empty-bin boundary for {names[idx]} requires unblinding")
+        overlap = [
+            j
+            for j in support
+            if j != idx
+            and np.intersect1d(support[idx], support[j], assume_unique=True).size
+        ]
+        if overlap:
+            others = ", ".join(names[overlap])
+            raise ValueError(
+                f"Shared empty-bin support for {names[idx]} and {others}; their individual boundaries are ambiguous"
+            )
+        if all(i == idx for i in tested):
+            continue
+        # A profile of another parameter may use this convention only for
+        # independent signal strengths. Check template and auxiliary coupling.
+        if type(fit.param_model) is not Mu or mapping is not None:
+            raise ValueError(
+                f"Cannot separate the empty-bin boundary for {names[idx]} from the requested model or mapping"
+            )
+        if fit._fold_debias_active() and (
+            fit.indata.logk_folds is not None or fit.indata.logk_folds_delta is not None
+        ):
+            raise ValueError(
+                f"Cannot certify empty-bin independence for {names[idx]} with fold-specific systematics"
+            )
+        local_bins = np.zeros(fit.indata.nbins, dtype=bool)
+        local_bins[support[idx]] = True
+        local = _bin_nuisances(fit, local_bins)
+        shared = _bin_nuisances(fit, ~local_bins, candidates=local)
+        if shared:
+            raise ValueError(
+                f"Empty-bin signal {names[idx]} shares nuisance parameters with other bins: {', '.join(names[sorted(shared)])}"
+            )
+        block = local | {idx}
+        for term in fit.external_terms + fit.mcstat_terms:
+            linked = set(term["indices"].numpy()).intersection(fit.floating_indices)
+            if block & linked and linked - block:
+                raise ValueError(
+                    f"Empty-bin signal {names[idx]} is coupled to other parameters by {term['name']}"
+                )
 
 
 def _boundary_reference(fit, key, mu0, sigma, mapping):
@@ -147,48 +344,6 @@ def _boundary_reference(fit, key, mu0, sigma, mapping):
     if not np.isfinite(score) or score < 0 or min(d1, d2) < 0:
         return None
     return ref, score
-
-
-def _fit_observed(fit, asimov, keys, indices, mapping):
-    """Return conditional references when an unrestricted Poisson fit is invalid."""
-    null_point = asimov.x.numpy()
-
-    def boundary_references():
-        original = fit.x.numpy()
-        fit.x.assign(null_point)
-        try:
-            refs = {}
-            for key, idx in zip(keys, indices):
-                mu0, sigma = _estimate(asimov, idx, mapping)
-                ref = _boundary_reference(fit, key, mu0, sigma, mapping)
-                if ref is None:
-                    return None
-                refs[key] = ref
-            return refs
-        finally:
-            fit.x.assign(original)
-
-    empty_poisson = (
-        not fit.chisqFit and not fit.covarianceFit and np.any(fit.nobs.numpy() == 0)
-    )
-    if empty_poisson:
-        scales = np.sqrt([float(asimov.cov[idx, idx]) for idx in indices])
-        if _empty_signal_bins(fit, null_point, indices, scales):
-            refs = boundary_references()
-            if refs is not None:
-                fit.x.assign(null_point)
-                return refs
-
-    fit.minimize()
-    if not fit.valid_limit_means():
-        if empty_poisson:
-            refs = boundary_references()
-            if refs is not None:
-                fit.x.assign(null_point)
-                return refs
-        raise ValueError("Invalid Poisson expectation in the observed limit fit")
-    _postfit_cov(fit)
-    return {}
 
 
 def do_asymptotic_limits(
@@ -213,16 +368,19 @@ def do_asymptotic_limits(
     x = fitter_asimov.x.numpy()
     x[indices] = 0
     fitter_asimov.x.assign(x)
+    pinned = []
     if fit_data:
-        frozen = list(fitter_asimov.frozen_params)
-        fitter_asimov.frozen_params.extend(fitter_asimov.parms[indices])
-        fitter_asimov.update_frozen_params()
-        if len(fitter_asimov.floating_indices):
-            fitter_asimov.minimize()
-        if not np.allclose(fitter_asimov.x.numpy()[indices], 0, atol=1e-10):
-            raise RuntimeError("The conditional fit moved a background-only parameter")
-        fitter_asimov.frozen_params = frozen
-        fitter_asimov.update_frozen_params()
+        pinned = _empty_signal_boundaries(fitter_asimov, indices, mapping)
+        fixed = sorted(set(indices) | set(pinned))
+        x[fixed] = 0
+        fitter_asimov.x.assign(x)
+        with _fixed(fitter_asimov, fixed):
+            if len(fitter_asimov.floating_indices):
+                fitter_asimov.minimize()
+            if not np.allclose(fitter_asimov.x.numpy()[fixed], 0, atol=1e-10):
+                raise RuntimeError(
+                    "The conditional fit moved a background-only parameter"
+                )
         if fitter_asimov.bbstat.enabled:
             fitter_asimov._profile_beta()
             fitter_asimov.bbstat.set_beta0(fitter_asimov.bbstat.beta)
@@ -239,11 +397,33 @@ def do_asymptotic_limits(
     fitter_asimov.center_asimov_external_terms()
     fitter_asimov.set_mcstat_asimov(True)
     _postfit_cov(fitter_asimov)
-    boundary = (
-        _fit_observed(fitter, fitter_asimov, args.asymptoticLimits, indices, mapping)
-        if fit_data
-        else {}
-    )
+    if fit_data:
+        if pinned:
+            fitter.x.assign(fitter_asimov.x)
+        with _fixed(fitter, pinned):
+            if len(fitter.floating_indices):
+                fitter.minimize()
+            valid_observed = fitter.valid_limit_means()
+            if valid_observed and len(fitter.floating_indices):
+                _postfit_cov(fitter)
+        if not valid_observed:
+            # A single fitted signal can also run outside the Poisson domain
+            # when the empty bins are only part of its support. Verify the
+            # one-sided minimum before taking that signal's bounded profile.
+            if (
+                pinned
+                or len(indices) != 1
+                or any(
+                    j != indices[0] and j < fitter.param_model.npoi
+                    for j in fitter.floating_indices
+                )
+                or not np.any(fitter.nobs.numpy() == 0)
+            ):
+                raise ValueError(
+                    "Invalid Poisson expectation in the observed limit fit"
+                )
+            fitter.x.assign(fitter_asimov.x)
+            pinned = indices
 
     clb_list = np.array([0.025, 0.16, 0.5, 0.84, 0.975])
     shape = (len(indices), len(args.levels))
@@ -252,75 +432,83 @@ def do_asymptotic_limits(
     limits_nll = np.full_like(limits, np.nan)
     limits_nll_obs = np.full_like(limits_obs, np.nan)
     for i, (key, idx) in enumerate(zip(args.asymptoticLimits, indices)):
-        xbest, xerr = _estimate(fitter_asimov, idx, mapping)
-        if not np.isfinite(xerr) or xerr <= 0:
-            raise ValueError(f"No finite positive Asimov uncertainty for {key}")
-        if fit_data and key not in boundary:
-            xobs, xobs_err = _estimate(fitter, idx, mapping)
-            muhat = xobs
-            nll_obs = float(fitter.reduced_nll())
-        elif fit_data:
-            nll_obs, score = boundary[key]
-            muhat = xbest
-            # The observed Hessian cannot supply a Gaussian uncertainty here.
-            # Use the local score and background expected information instead.
-            xobs_err = xerr
-            factor = _mcstat_contour_factor(fitter_asimov, idx, mapping)
-            xobs = xbest - score * factor * xerr**2
-            logger.warning(
-                f"Using the physical boundary for the observed {key} profile "
-                "and the background expected information for its Gaussian limit"
-            )
-        if "likelihood" in args.modes:
-            nll_asimov = float(fitter_asimov.reduced_nll())
-            factor_asimov = _mcstat_contour_factor(fitter_asimov, idx, mapping)
-            if fit_data:
-                factor_obs = (
-                    _mcstat_contour_factor(fitter, idx, mapping)
-                    if key not in boundary
-                    else factor_asimov
-                )
-
-        for j, cl_s in enumerate(args.levels):
-            for k, cl_b in enumerate(clb_list):
-                if "gaussian" in args.modes:
-                    limits[i, j, k] = xbest + xerr * (
-                        norm.ppf(cl_b) - norm.ppf(cl_b * cl_s)
+        # The remaining independent empty-bin directions stay on their
+        # physical boundaries throughout this observed parameter's scan.
+        with _fixed(fitter, [j for j in pinned if j != idx]):
+            xbest, xerr = _estimate(fitter_asimov, idx, mapping)
+            if not np.isfinite(xerr) or xerr <= 0:
+                raise ValueError(f"No finite positive Asimov uncertainty for {key}")
+            if fit_data and idx not in pinned:
+                xobs, xobs_err = _estimate(fitter, idx, mapping)
+                muhat = xobs
+                nll_obs = float(fitter.reduced_nll())
+            elif fit_data:
+                ref = _boundary_reference(fitter, key, xbest, xerr, mapping)
+                if ref is None:
+                    raise ValueError(
+                        f"The observed profile for {key} has no minimum at its empty-bin boundary"
                     )
-                if "likelihood" in args.modes:
-                    limits_nll[i, j, k] = (
-                        asymptotic_limits.compute_expected_likelihood_limit(
-                            fitter_asimov,
-                            nll_asimov,
-                            key,
-                            cl_s,
-                            cl_b,
-                            mu0=xbest,
-                            sigma=xerr,
-                            mapping=mapping,
-                            contour_factor=factor_asimov,
+                nll_obs, score = ref
+                muhat = xbest
+                # The observed Hessian cannot supply a Gaussian uncertainty here.
+                # Use the local score and background expected information instead.
+                xobs_err = xerr
+                factor = _mcstat_contour_factor(fitter_asimov, idx, mapping)
+                xobs = xbest - score * factor * xerr**2
+                logger.warning(
+                    f"Using the physical boundary for the observed {key} profile "
+                    "and the background expected information for its Gaussian limit"
+                )
+            if "likelihood" in args.modes:
+                nll_asimov = float(fitter_asimov.reduced_nll())
+                factor_asimov = _mcstat_contour_factor(fitter_asimov, idx, mapping)
+                if fit_data:
+                    factor_obs = (
+                        _mcstat_contour_factor(fitter, idx, mapping)
+                        if idx not in pinned
+                        else factor_asimov
+                    )
+
+            for j, cl_s in enumerate(args.levels):
+                for k, cl_b in enumerate(clb_list):
+                    if "gaussian" in args.modes:
+                        limits[i, j, k] = xbest + xerr * (
+                            norm.ppf(cl_b) - norm.ppf(cl_b * cl_s)
                         )
-                    )
+                    if "likelihood" in args.modes:
+                        limits_nll[i, j, k] = (
+                            asymptotic_limits.compute_expected_likelihood_limit(
+                                fitter_asimov,
+                                nll_asimov,
+                                key,
+                                cl_s,
+                                cl_b,
+                                mu0=xbest,
+                                sigma=xerr,
+                                mapping=mapping,
+                                contour_factor=factor_asimov,
+                            )
+                        )
 
-            if "gaussian" in args.modes and fit_data:
-                limits_obs[i, j] = asymptotic_limits.compute_gaussian_limit(
-                    key, xobs, xobs_err, xerr, cl_s, mu0=xbest
-                )
-            if "likelihood" in args.modes and fit_data:
-                limits_nll_obs[i, j] = asymptotic_limits.compute_likelihood_limit(
-                    fitter,
-                    fitter_asimov,
-                    nll_obs,
-                    nll_asimov,
-                    key,
-                    cl_s,
-                    muhat=muhat,
-                    mu0=xbest,
-                    sigma=xerr,
-                    mapping=mapping,
-                    contour_factor=factor_obs,
-                    contour_factor_asimov=factor_asimov,
-                )
+                if "gaussian" in args.modes and fit_data:
+                    limits_obs[i, j] = asymptotic_limits.compute_gaussian_limit(
+                        key, xobs, xobs_err, xerr, cl_s, mu0=xbest
+                    )
+                if "likelihood" in args.modes and fit_data:
+                    limits_nll_obs[i, j] = asymptotic_limits.compute_likelihood_limit(
+                        fitter,
+                        fitter_asimov,
+                        nll_obs,
+                        nll_asimov,
+                        key,
+                        cl_s,
+                        muhat=muhat,
+                        mu0=xbest,
+                        sigma=xerr,
+                        mapping=mapping,
+                        contour_factor=factor_obs,
+                        contour_factor_asimov=factor_asimov,
+                    )
 
     if "gaussian" in args.modes:
         ws.add_limits_hist(

@@ -3632,14 +3632,79 @@ class Fitter:
         Ainv = tf.linalg.inv(A)
         return Ainv + Ainv @ self.mcstat_M @ Ainv
 
+    def _curvature_error(self, floating_hess):
+        """Identify floating parameters in directions that failed factorization."""
+        names = self.parms[self.floating_indices].astype(str)
+        hess = np.asarray(floating_hess)
+        finite = np.all(np.isfinite(hess), axis=1)
+        if not np.all(finite):
+            return ValueError(
+                f"Non-finite Hessian entries for {', '.join(names[~finite])}"
+            )
+
+        diagonal = np.diag(hess)
+        if np.any(diagonal <= 0):
+            affected = names[diagonal <= 0]
+            return ValueError(
+                "Non-positive Hessian curvature along floating parameter(s): "
+                + ", ".join(affected)
+            )
+
+        # A flat combination can have strictly positive curvature along each
+        # coordinate separately. Use dimensionless coordinates, so rescaling
+        # a parameter cannot make it disappear from the diagnostic.
+        scale = np.sqrt(diagonal)
+        normalized = (hess / scale[:, None]) / scale[None, :]
+        values, vectors = np.linalg.eigh(normalized)
+        tolerance = len(values) * np.finfo(hess.dtype).eps * np.max(np.abs(values))
+        # Keep the dominant coordinates of each poorly determined mode. At
+        # least the smallest mode is reported even when different numerical
+        # factorizations disagree at roundoff.
+        modes = np.abs(vectors[:, values <= max(tolerance, values[0])])
+        affected = np.any(modes >= 0.1 * np.max(modes, axis=0), axis=1)
+        return ValueError(
+            "Non-positive or numerically singular Hessian curvature in a combination "
+            "of floating parameters: " + ", ".join(names[affected])
+        )
+
+    def check_limit_covariance(self, hess, cov):
+        """Check identifiability after a numerically successful factorization.
+
+        H_ii * (H^-1)_ii is the ratio between conditional and profiled
+        curvature. In a degenerate direction a positive pivot at roundoff can
+        produce a finite covariance. This scale-invariant diagonal check costs
+        O(n); decompose the floating block only to diagnose a failure.
+        """
+        idx = self.floating_indices
+        if not len(idx):
+            return
+
+        def diagonal(matrix):
+            if tf.is_tensor(matrix):
+                return tf.gather(tf.linalg.diag_part(matrix), idx).numpy()
+            return np.diagonal(matrix)[idx]
+
+        curvature = diagonal(hess)
+        variance = diagonal(cov)
+        tolerance = len(idx) * np.finfo(curvature.dtype).eps
+        with np.errstate(over="ignore", invalid="ignore"):
+            inflation = curvature * variance
+        if not np.all((curvature > 0) & (variance > 0) & (inflation < 1.0 / tolerance)):
+            raise self._curvature_error(np.asarray(hess)[np.ix_(idx, idx)])
+
     def edmval_cov(self, grad, hess):
+        subgrad, subhess = grad, hess
         if len(self.frozen_params) > 0:
             # Only keep parameters that were floating in the fit
             subgrad = tf.gather(grad, self.floating_indices, axis=0)
             subhess = tf.gather(hess, self.floating_indices, axis=0)
             subhess = tf.gather(subhess, self.floating_indices, axis=1)
+        try:
             edmval, cov = edmval_cov(subgrad, subhess)
+        except tfh.CurvatureError as exc:
+            raise self._curvature_error(subhess) from exc
 
+        if len(self.frozen_params) > 0:
             # update only the covariance entries for parameters that were floating in the fit
             coords = tf.stack(
                 tf.meshgrid(
@@ -3652,9 +3717,7 @@ class Fitter:
             updates = tf.reshape(cov, [-1])
 
             cov = tf.tensor_scatter_nd_update(self.cov, coords, updates)
-            return edmval, cov
-        else:
-            return edmval_cov(grad, hess)
+        return edmval, cov
 
     def edmval_cov_rows_hessfree(
         self, grad, row_indices, rtol=1e-10, maxiter=None, hessp=None
@@ -6663,13 +6726,10 @@ class Fitter:
                 hess = floating.restrict_hess(hess)
 
                 # use a Cholesky decomposition to easily detect the non-positive-definite case
-                chol = tf.linalg.cholesky(hess)
-
-                # FIXME catch this exception to mark failed toys and continue
-                if tf.reduce_any(tf.math.is_nan(chol)).numpy():
-                    raise ValueError(
-                        "Cholesky decomposition failed, Hessian is not positive-definite"
-                    )
+                try:
+                    chol = tfh.curvature_cholesky(hess)
+                except tfh.CurvatureError as exc:
+                    raise self._curvature_error(hess) from exc
 
                 del hess
                 gradv = grad[..., None]
