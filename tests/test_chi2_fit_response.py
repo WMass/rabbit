@@ -259,7 +259,7 @@ def test_fully_absorbed_mappings(tmp_path, caplog):
     assert f.nfreeparms == 2
     with caplog.at_level(logging.WARNING):
         for mapping in [("BaseMapping",), ("Project", "ch0")]:
-            assert postfit_chi2(f, mapping) == (0.0, 0)
+            assert postfit_chi2(f, mapping) == [0.0, 0]
     assert not [r for r in caplog.records if "chi2:" in r.getMessage()]
 
 
