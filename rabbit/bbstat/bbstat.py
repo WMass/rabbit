@@ -111,6 +111,21 @@ class BinByBinStat:
                 f"choices are {VALID_BIN_BY_BIN_STAT_TYPES}"
             )
 
+        # The beta variations (MC-stat correlations from the bins of an unmasked
+        # channel to a masked one, hbetavariations) need a beta per process, and
+        # are applied for the multiplicative types only
+        if getattr(indata, "betavar", None) is not None and self.enabled:
+            if self.binByBinStatMode != "full" or self.binByBinStatType not in [
+                "gamma",
+                "normal-multiplicative",
+            ]:
+                raise ValueError(
+                    "The input has beta variations (MC-stat correlations to masked "
+                    "channels), these are only implemented for --binByBinStatMode full "
+                    "with --binByBinStatType gamma or normal-multiplicative, got "
+                    f"{self.binByBinStatMode} with {self.binByBinStatType}"
+                )
+
         # FIXME for now this is needed even if binByBinStat is off because
         # of how it is used in the global impacts and uncertainty band
         # computations (gradient is allowed to be zero or None and then

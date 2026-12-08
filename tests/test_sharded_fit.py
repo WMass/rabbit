@@ -752,6 +752,14 @@ _SHARDED_SAFE = {
     # the model's declared scales. All [nparams]-sized, no bin axis anywhere,
     # so sharding cannot change it.
     "warn_if_weak",
+    # parameter-level: reads one POI's blinding offset, no bin axis
+    "poi_is_blinded",
+    # one minimize() and reduced_nll() through the sharded loss, like a scan
+    # point, then restores x and the fitter-level beta. The sharded loss
+    # profiles the betas from x at every evaluation, so every later output is
+    # unchanged: with --nDevices 2 the fit results are identical with and
+    # without it
+    "significance",
 }
 
 

@@ -125,7 +125,8 @@ def main():
         print(
             "\n".join(
                 [
-                    f"   {l:<30} {round(p, nround):>6} +/- {round(c, nround):>10} + {round(c_asym[0], nround):>10} - {round(c_asym[1], nround):>10}"
+                    # c_asym is the [down, up] shift (down < 0)
+                    f"   {l:<30} {round(p, nround):>6} +/- {round(c, nround):>10} + {round(c_asym[1], nround):>10} - {round(-c_asym[0], nround):>10}"
                     + (
                         ""
                         if args.noPrefit

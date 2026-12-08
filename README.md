@@ -132,6 +132,12 @@ For example:
 rabbit_fit.py test_tensor.hdf5 -o results/fitresult.hdf5 -t 0 --doImpacts --globalImpacts --saveHists --computeHistErrors
 ```
 
+### Significance
+`--significance` tests each POI against 0, the background-only hypothesis for a POI that scales a signal: it refits with the POI fixed at 0 and every other parameter profiled, the other POIs included (combine fixes them unless `--floatOtherPOIs 1`), and computes $q_0 = 2(\mathrm{NLL}(0) - \mathrm{NLL}_\mathrm{min})$, one-sided ($q_0 = 0$ for a best fit at or below 0), $Z = \sqrt{q_0}$ and $p_0 = \Phi(-Z)$. Give POI names to test only those. With `-t -1` it is the expected significance for the signal set by `--expectSignal`; with toys, each toy gets its own. A fit to data needs the POI unblinded with `--unblind`; the expected significance alone (`-t -1`) does not. The results are stored as `results["significance"][<POI>]`, a dict with `q0`, `Z`, `p0` and `poi_hat`:
+```bash
+rabbit_fit.py test_tensor.hdf5 -o results/ -t -1 0 --unblind --significance
+```
+
 ### Bin-by-bin statistical uncertainties
 Bin-by-bin statistical uncertainties on the templates are added by default and can be disabled at runtime using the `--noBinByBinStat` option. 
 The Barlow-Beeston method is used to add implicit nuisance parameters for each template bin.
@@ -140,6 +146,7 @@ Its variance is fixed at the nominal process composition. With `--binByBinStatDy
 The Barlow-Beeston-full method can be used by specifying `--binByBinStatMode full` which introduces implicit nuisance parameters for each process and each template bin.
 By default these nuisance parameters are multiplied to the expected events and follow a gamma distribution for the probability density.
 Gaussian uncertainties can also be used with `--binByBinStatType normal-additive` for an additive scaling or `--binByBinStatType normal-multiplicative` for a multiplicative scaling.
+Inputs with beta variations (`TensorWriter.add_beta_variations`, MC-stat correlations from the bins of an unmasked channel to a masked one, e.g. the gen-level yields of an unfolding) need `--binByBinStatMode full` with `--binByBinStatType gamma` or `normal-multiplicative`; the fit stops with an error otherwise (these correlations used to be dropped silently, e.g. in the default lite mode).
 In the case of `--binByBinStatMode full` and `--binByBinStatType gamma` no analytic solution is available and in each bin a 1D minimization is performed using Newton's method which can significantly increase the time required in the fit. 
 
 ### Chi-square fits
