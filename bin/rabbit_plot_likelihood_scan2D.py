@@ -314,6 +314,7 @@ def plot_scan(
 
 def main():
     args = make_parser().parse_args()
+    outdir = output_tools.make_plot_dir(args.outpath, eoscp=args.eoscp)
 
     if len(args.scales) > len(args.params):
         raise Exception("""
@@ -394,7 +395,6 @@ def main():
             titlePos=args.titlePos,
             spiral_scan=args.spiralScan,
         )
-        outdir = output_tools.make_plot_dir(args.outpath, eoscp=args.eoscp)
         outfile = os.path.join(outdir, f"nll_scan2D_{px}_{py}")
         writeOutput(
             fig,
