@@ -6468,11 +6468,15 @@ class Fitter:
                             )
                         else:
                             xval = floating.embed(res_gn["x"])
+                            gn_nit = res_gn.nit
+                            gn_fun = float(res_gn.fun)
+                            res_gn.pop("_final_hess_state", None)
+                            del res_gn
                             logger.info(
                                 f"[minimize] Gauss-Newton warm start finished in "
                                 f"{time.perf_counter() - _t_gn:.1f} s "
-                                f"({res_gn.nit} iters, loss {float(v0_gn):.6f} -> "
-                                f"{float(res_gn.fun):.6f}); switching to exact Hessian."
+                                f"({gn_nit} iters, loss {float(v0_gn):.6f} -> "
+                                f"{gn_fun:.6f}); switching to exact Hessian."
                             )
                         self.x.assign(pc_cell[0].to_physical(xval))
                         snapshotter.update(xval)
