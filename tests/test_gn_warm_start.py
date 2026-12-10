@@ -227,3 +227,41 @@ def test_gn_warm_start_cli_parsing_and_validation():
             fitter.make_fitter(
                 indata, pm, make_options(gnWarmStartMaxiter=0), do_blinding=False
             )
+
+
+def test_tau_change_invalidates_cached_fit_hess_and_sharded_noprofile_matches():
+    """Changing tau must invalidate _cached_fit_hess, and sharded
+    loss_val_grad_hess(profile=False) must return beta-fixed (val, grad, hess)
+    matching single-device."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        f1 = _build_abcd_fitter(
+            tmpdir, symmetric=True, ndevices=1, minimizerMethod="tf-trust-exact"
+        )
+        f2 = _build_abcd_fitter(
+            tmpdir, symmetric=True, ndevices=2, minimizerMethod="tf-trust-exact"
+        )
+        f1.minimize()
+        assert f1.__dict__.get("_cached_fit_hess") is not None
+
+        # Change tau before postfit loss_val_grad_hess: cache must invalidate
+        f1.tau.assign(f1.tau.numpy() + 0.5)
+        v_after, g_after, H_after = f1.loss_val_grad_hess(profile=True)
+        v_ref, g_ref, H_ref = f1._loss_val_grad_hess_jacobian(profile=True)
+        np.testing.assert_allclose(float(v_after), float(v_ref), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(
+            g_after.numpy(), g_ref.numpy(), rtol=1e-11, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            H_after.numpy(), H_ref.numpy(), rtol=1e-10, atol=1e-10
+        )
+
+        # Sharded profile=False must return beta-fixed value, gradient, and Hessian
+        x_pt = f1.x.numpy() + 0.2
+        f1.x.assign(x_pt)
+        f2.x.assign(x_pt)
+        f2.tau.assign(f1.tau.numpy())
+        v1_np, g1_np, H1_np = f1._loss_val_grad_hess_jacobian(profile=False)
+        v2_np, g2_np, H2_np = f2.loss_val_grad_hess(profile=False)
+        np.testing.assert_allclose(float(v2_np), float(v1_np), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(g2_np.numpy(), g1_np.numpy(), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(H2_np.numpy(), H1_np.numpy(), rtol=1e-10, atol=1e-10)
