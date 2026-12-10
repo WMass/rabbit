@@ -16,6 +16,7 @@ Any configuration outside the supported subset automatically falls back to the
 standard autodiff / batched-HVP implementation in :class:`rabbit.fitter.Fitter`.
 """
 
+import inspect
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -38,9 +39,15 @@ def _is_fast_abcd_model(pm):
 
 
 def _regularizer_supports_direct_hessian(reg):
-    """Whether ``reg`` is parameter-only and exposes an analytical Hessian."""
-    return (not getattr(reg, "needs_observables", True)) and hasattr(
-        reg, "compute_nll_penalty_hessian"
+    """Whether ``reg`` is parameter-only and exposes ``compute_nll_penalty_hessian(params, n_out=...)``."""
+    if getattr(reg, "needs_observables", True):
+        return False
+    fn = getattr(reg, "compute_nll_penalty_hessian", None)
+    if not callable(fn):
+        return False
+    params = inspect.signature(fn).parameters
+    return "n_out" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
 
 

@@ -865,10 +865,10 @@ class MultiDeviceFitter(Fitter):
                     for _k, _name in enumerate(_BLINDING_OFFSET_ATTRS, start=1):
                         setattr(shard.blinding, _name, aux[_k])
 
-            def nll_local(x, aux):
+            def nll_local(x, aux, profile=True):
                 _pin(x, aux)
                 nexp, _, beta = shard._compute_yields_with_beta(
-                    profile=True, compute_norm=False, full=False
+                    profile=profile, compute_norm=False, full=False
                 )
                 ln = shard._compute_ln(nexp[: shard.indata.nbins], full_nll=False)
                 lbeta = shard._compute_lbeta(beta, full_nll=False)
@@ -877,7 +877,14 @@ class MultiDeviceFitter(Fitter):
             def vg(x, aux):
                 with tf.GradientTape() as t:
                     t.watch(x)
-                    v = nll_local(x, aux)
+                    v = nll_local(x, aux, profile=True)
+                g = t.gradient(v, x, unconnected_gradients=tf.UnconnectedGradients.ZERO)
+                return v, g
+
+            def vg_noprofile(x, aux):
+                with tf.GradientTape() as t:
+                    t.watch(x)
+                    v = nll_local(x, aux, profile=False)
                 g = t.gradient(v, x, unconnected_gradients=tf.UnconnectedGradients.ZERO)
                 return v, g
 
@@ -911,6 +918,7 @@ class MultiDeviceFitter(Fitter):
                 tf.function(vg, jit_compile=jit),
                 tf.function(vgp, jit_compile=jit),
                 tf.function(beta_local, jit_compile=jit),
+                tf.function(vg_noprofile, jit_compile=jit),
             )
 
         self._shard_graph_fns = [make_shard_fns(shard) for shard in self.shards]
@@ -1002,13 +1010,13 @@ class MultiDeviceFitter(Fitter):
                 parts.append(self._global_graph_fns[0](tf.identity(x0)))
             return tf.add_n(parts)
 
-        def _loss_val_grad():
+        def _loss_val_grad(fn_idx=1):
             x0 = tf.identity(self.x)
             aux = _read_aux()
             vs, gs = [], []
             for shard, fns in zip(self.shards, self._shard_graph_fns):
                 with tf.device(shard.device):
-                    v, g = fns[1](tf.identity(x0), _to_device(aux))
+                    v, g = fns[fn_idx](tf.identity(x0), _to_device(aux))
                 vs.append(v)
                 gs.append(g)
             with tf.device(self.shards[0].device):
@@ -1087,7 +1095,8 @@ class MultiDeviceFitter(Fitter):
             self.bbstat.beta.assign(full)
 
         self.loss_val = tf.function(_loss_val)
-        self.loss_val_grad = tf.function(_loss_val_grad)
+        self.loss_val_grad = tf.function(lambda: _loss_val_grad(1))
+        _loss_val_grad_noprofile = tf.function(lambda: _loss_val_grad(4))
         self.loss_val_grad_hessp_revrev = tf.function(_loss_val_grad_hessp)
         if self.hvp_method == "fwdrev":
             logger.warning(
@@ -1115,7 +1124,11 @@ class MultiDeviceFitter(Fitter):
                 self._cached_fit_hess = None
             dh = self._get_direct_hessian()
             if dh is not None:
-                val, grad = self.loss_val_grad()
+                val, grad = (
+                    self.loss_val_grad()
+                    if profile or not self.bbstat.enabled
+                    else _loss_val_grad_noprofile()
+                )
                 hess = dh.hessian(profile=profile)
                 return val, grad, hess
             if not profile:
