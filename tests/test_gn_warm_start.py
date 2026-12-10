@@ -265,3 +265,82 @@ def test_tau_change_invalidates_cached_fit_hess_and_sharded_noprofile_matches():
         np.testing.assert_allclose(float(v2_np), float(v1_np), rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(g2_np.numpy(), g1_np.numpy(), rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(H2_np.numpy(), H1_np.numpy(), rtol=1e-10, atol=1e-10)
+
+
+def test_gn_warm_start_with_kfold_debias(tmp_path):
+    """Under k-fold de-biasing, gauss_newton=True returns a PSD full-sample GN
+    matrix while Stage 1 descends the exact jackknife objective and Stage 2
+    polishes to the same minimum as pure exact Newton."""
+    import hist
+
+    from rabbit import tensorwriter
+
+    ax = hist.axis.Regular(6, 0.0, 6.0, name="x")
+    ax_f = hist.axis.Integer(0, 2, name="mcfold", flow=False)
+    rng = np.random.default_rng(31)
+    sig_f = rng.uniform(50.0, 100.0, size=(6, 2))
+    bkg_f = rng.uniform(20.0, 40.0, size=(6, 2))
+
+    def _fh(arr):
+        h = hist.Hist(ax, ax_f, storage=hist.storage.Weight())
+        h.values()[...] = arr
+        h.variances()[...] = arr * 0.25
+        return h
+
+    tw = tensorwriter.TensorWriter(sparse=False, systematic_type="log_normal")
+    tw.add_channel([ax], "ch0")
+    h_data = hist.Hist(ax, storage=hist.storage.Weight())
+    h_data.values()[...] = (sig_f.sum(1) + bkg_f.sum(1)) * rng.uniform(
+        0.92, 1.08, size=6
+    )
+    h_data.variances()[...] = h_data.values()
+    tw.add_data(h_data, "ch0")
+    tw.add_process(_fh(sig_f), "Sig", "ch0", signal=True, fold_axis="mcfold")
+    tw.add_process(_fh(bkg_f), "Bkg", "ch0", fold_axis="mcfold")
+    for k in range(2):
+        s_up = sig_f * (1.12 if k == 0 else 1.06)
+        s_dn = sig_f * (0.90 if k == 0 else 0.94)
+        tw.add_systematic(
+            [_fh(s_up), _fh(s_dn)],
+            f"s{k}",
+            "Sig" if k == 0 else "Bkg",
+            "ch0",
+            symmetrize=None,
+            fold_axis="mcfold",
+        )
+    path = tmp_path / "kfold_gn.hdf5"
+    tw.write(outfolder=str(path.parent), outfilename=path.name)
+
+    def _mk(gn):
+        indata = inputdata.FitInputData(str(path))
+        pm = load_model("Ones", indata)
+        opts = make_options(
+            minimizerMethod="tf-trust-exact",
+            mcStatDebias="kfold",
+            gnWarmStart=gn,
+            gnWarmStartGtol=0.5,
+            gnWarmStartMaxiter=30,
+        )
+        f = fitter.make_fitter(indata, pm, opts, do_blinding=False)
+        f.set_nobs(indata.data_obs)
+        return f
+
+    f_ref = _mk(False)
+    f_gn = _mk(True)
+    assert f_gn._fold_debias_active()
+
+    x0 = f_ref.x.numpy() + np.array([0.8, -0.7])
+    f_ref.x.assign(x0)
+    f_gn.x.assign(x0)
+
+    H_gn_kf = (
+        f_gn._get_direct_hessian().hessian(profile=True, gauss_newton=True).numpy()
+    )
+    assert float(np.linalg.eigvalsh(H_gn_kf).min()) >= -1e-10
+
+    f_ref.minimize()
+    f_gn.minimize()
+    np.testing.assert_allclose(
+        float(f_gn.loss_val()), float(f_ref.loss_val()), rtol=1e-9, atol=1e-9
+    )
+    np.testing.assert_allclose(f_gn.x.numpy(), f_ref.x.numpy(), rtol=1e-5, atol=1e-5)
