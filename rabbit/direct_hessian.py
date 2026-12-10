@@ -460,8 +460,6 @@ class DirectHessianBuilder:
         add_ubeta=True,
         comp_weight=0.0,
         comp_meat=False,
-        return_parts=False,
-        use_row_filter=False,
     ):
         has_fb = fixed_beta is not None
         has_cw = comp_weight != 0.0
@@ -669,6 +667,7 @@ class DirectHessianBuilder:
         comp_meat=False,
         return_parts=False,
         use_row_filter=False,
+        gauss_newton=False,
     ):
         """Exact Hessian contribution of a single (norm_bp, logk_term) likelihood term.
 
@@ -727,6 +726,18 @@ class DirectHessianBuilder:
             if has_zv
             else tf.broadcast_to(g_v[:, None], [nbins, nproc])
         )
+        if gauss_newton:
+            # Clamp the per-bin curvature matrix to be positive semidefinite
+            # (2x2 Sylvester criterion when zero-variance processes are present).
+            w_vv_eff = tf.maximum(w_vv, 0.0)
+            if has_zv:
+                w_cc_eff = tf.maximum(w_cc, 0.0)
+                max_vc = tf.sqrt(w_vv_eff * w_cc_eff)
+                w_vc_eff = tf.clip_by_value(w_vc, -max_vc, max_vc)
+            else:
+                w_cc_eff = w_vc_eff = None
+        else:
+            w_vv_eff, w_vc_eff, w_cc_eff = w_vv, w_vc, w_cc
 
         # Determine which systematic columns we need (all, or only [:nsyst_stat] for stat_only)
         if stat_only_nstat is not None:
@@ -787,155 +798,171 @@ class DirectHessianBuilder:
                 J_v = tf.einsum("bp,bps->bs", sv_bp, logk_term)
                 J_c = tf.einsum("bp,bps->bs", sc_bp, logk_term) if has_zv else None
 
-            for p in range(nproc):
-                acols = self.proc_active_cols[p]
-                arows = (
-                    self.proc_active_rows[p]
-                    if (use_row_filter and log_normal and fold_bound_base is None)
-                    else None
-                )
-                if (
-                    acols is not None
-                    and len(acols) == 0
-                    and not self.proc_has_fold_diff[p]
-                ):
-                    continue
-                if arows is not None and int(arows.shape[0]) == 0:
-                    continue
-
-                if not use_fast_einsum or log_normal:
+            if not gauss_newton or not use_fast_einsum:
+                need_hss_p = log_normal and not gauss_newton
+                for p in range(nproc):
+                    acols = self.proc_active_cols[p]
+                    arows = (
+                        self.proc_active_rows[p]
+                        if (use_row_filter and log_normal and fold_bound_base is None)
+                        else None
+                    )
                     if (
                         acols is not None
+                        and len(acols) == 0
                         and not self.proc_has_fold_diff[p]
-                        and nsyst_need == nsyst
                     ):
-                        cols_tf = tf.constant(acols, dtype=tf.int32)
-                        lp_sub = (
-                            tf.gather(logk_term[:, p, :], cols_tf, axis=1)
-                            if sym
-                            else tf.gather(logk_term[:, p, :, :], cols_tf, axis=2)
-                        )
-                        d1_sub = None if sym else tf.gather(d1_asym, cols_tf)
-                        E_sub = self._effective_proc_logk(
-                            lp_sub, d1_sub
-                        )  # [nbins, k_p]
-                        if not use_fast_einsum:
-                            eye_sub = tf.one_hot(
-                                cols_tf, nsyst_need, dtype=dtype
-                            )  # [k_p, nsyst]
-                            J_v = J_v + tf.matmul(sv_bp[:, p : p + 1] * E_sub, eye_sub)
-                            if has_zv:
-                                J_c = J_c + tf.matmul(
-                                    sc_bp[:, p : p + 1] * E_sub, eye_sub
-                                )
-                        if log_normal:
-                            if arows is not None:
-                                E_r = tf.gather(E_sub, arows, axis=0)
-                                a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
-                                h_sub = tf.matmul(E_r, E_r * a_r, transpose_a=True)
-                            else:
-                                h_sub = tf.matmul(
-                                    E_sub, E_sub * a_bp[:, p : p + 1], transpose_a=True
-                                )
-                            idx_grid = tf.stack(
-                                tf.meshgrid(cols_tf, cols_tf, indexing="ij"), axis=-1
-                            )
-                            H_ss = tf.tensor_scatter_nd_add(
-                                H_ss,
-                                tf.reshape(idx_grid, [-1, 2]),
-                                tf.reshape(h_sub, [-1]),
-                            )
-                    elif (
-                        use_fast_einsum
-                        and log_normal
-                        and (
-                            arows is not None
-                            or (
-                                self.proc_col_span[p] is not None
-                                and not self.proc_has_fold_diff[p]
-                            )
-                        )
-                    ):
-                        cspan = (
-                            None
-                            if self.proc_has_fold_diff[p]
-                            else self.proc_col_span[p]
-                        )
-                        if cspan is not None:
-                            c_lo, c_hi = cspan
-                            lk_p = logk_term[:, p, c_lo:c_hi]
-                        else:
-                            c_lo, c_hi = 0, nsyst_need
-                            lk_p = logk_term[:, p, :nsyst_need]
-                        if arows is not None:
-                            E_r = tf.gather(lk_p, arows, axis=0)
-                            a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
-                        else:
-                            E_r = lk_p
-                            a_r = a_bp[:, p : p + 1]
-                        h_s = tf.matmul(E_r, E_r * a_r, transpose_a=True)
-                        del E_r, a_r
-                        if cspan is not None:
-                            h_s = tf.pad(
-                                h_s,
-                                [[c_lo, nsyst_need - c_hi], [c_lo, nsyst_need - c_hi]],
-                            )
-                        H_ss = H_ss + h_s
-                        del h_s
-                    else:
-                        E_p, D_p = _proc_slopes(p)
-                        if not use_fast_einsum:
-                            J_v = J_v + sv_bp[:, p : p + 1] * E_p
-                            if has_zv and self.proc_has_zv[p]:
-                                J_c = J_c + sc_bp[:, p : p + 1] * E_p
-                        if log_normal:
-                            if arows is not None and D_p is None:
-                                E_r = tf.gather(E_p, arows, axis=0)
-                                a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
-                                H_ss = H_ss + tf.matmul(
-                                    E_r, E_r * a_r, transpose_a=True
-                                )
-                                del E_r, a_r, E_p
-                            else:
-                                H_ss = H_ss + tf.matmul(
-                                    E_p, E_p * a_bp[:, p : p + 1], transpose_a=True
-                                )
-                                del E_p
-                            if D_p is not None and fitter.mcstat_fold_bound > 0.0:
-                                H_ss = H_ss + tf.matmul(
-                                    D_p,
-                                    D_p * (a_bp[:, p : p + 1] * b2[:, p : p + 1]),
-                                    transpose_a=True,
-                                )
-                            del D_p
-                        else:
-                            del E_p, D_p
+                        continue
+                    if arows is not None and int(arows.shape[0]) == 0:
+                        continue
 
-                if d2_asym is not None:
-                    l1_p = logk_term[:, p, 1, :nsyst_need]
-                    if fold_bound_base is not None and self.proc_has_fold_diff[p]:
-                        l1_f = logk_full[:, p, 1, :nsyst_need]
-                        l1_eff = l1_f + b1[:, p : p + 1] * (l1_p - l1_f)
-                    else:
-                        l1_eff = l1_p
-                    diag_extra = diag_extra + tf.reduce_sum(
-                        a_bp[:, p : p + 1] * l1_eff, axis=0
-                    )
+                    if not use_fast_einsum or need_hss_p:
+                        if (
+                            acols is not None
+                            and not self.proc_has_fold_diff[p]
+                            and nsyst_need == nsyst
+                        ):
+                            cols_tf = tf.constant(acols, dtype=tf.int32)
+                            lp_sub = (
+                                tf.gather(logk_term[:, p, :], cols_tf, axis=1)
+                                if sym
+                                else tf.gather(logk_term[:, p, :, :], cols_tf, axis=2)
+                            )
+                            d1_sub = None if sym else tf.gather(d1_asym, cols_tf)
+                            E_sub = self._effective_proc_logk(
+                                lp_sub, d1_sub
+                            )  # [nbins, k_p]
+                            if not use_fast_einsum:
+                                eye_sub = tf.one_hot(
+                                    cols_tf, nsyst_need, dtype=dtype
+                                )  # [k_p, nsyst]
+                                J_v = J_v + tf.matmul(
+                                    sv_bp[:, p : p + 1] * E_sub, eye_sub
+                                )
+                                if has_zv:
+                                    J_c = J_c + tf.matmul(
+                                        sc_bp[:, p : p + 1] * E_sub, eye_sub
+                                    )
+                            if need_hss_p:
+                                if arows is not None:
+                                    E_r = tf.gather(E_sub, arows, axis=0)
+                                    a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
+                                    h_sub = tf.matmul(E_r, E_r * a_r, transpose_a=True)
+                                else:
+                                    h_sub = tf.matmul(
+                                        E_sub,
+                                        E_sub * a_bp[:, p : p + 1],
+                                        transpose_a=True,
+                                    )
+                                idx_grid = tf.stack(
+                                    tf.meshgrid(cols_tf, cols_tf, indexing="ij"),
+                                    axis=-1,
+                                )
+                                H_ss = tf.tensor_scatter_nd_add(
+                                    H_ss,
+                                    tf.reshape(idx_grid, [-1, 2]),
+                                    tf.reshape(h_sub, [-1]),
+                                )
+                        elif (
+                            use_fast_einsum
+                            and need_hss_p
+                            and (
+                                arows is not None
+                                or (
+                                    self.proc_col_span[p] is not None
+                                    and not self.proc_has_fold_diff[p]
+                                )
+                            )
+                        ):
+                            cspan = (
+                                None
+                                if self.proc_has_fold_diff[p]
+                                else self.proc_col_span[p]
+                            )
+                            if cspan is not None:
+                                c_lo, c_hi = cspan
+                                lk_p = logk_term[:, p, c_lo:c_hi]
+                            else:
+                                c_lo, c_hi = 0, nsyst_need
+                                lk_p = logk_term[:, p, :nsyst_need]
+                            if arows is not None:
+                                E_r = tf.gather(lk_p, arows, axis=0)
+                                a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
+                            else:
+                                E_r = lk_p
+                                a_r = a_bp[:, p : p + 1]
+                            h_s = tf.matmul(E_r, E_r * a_r, transpose_a=True)
+                            del E_r, a_r
+                            if cspan is not None:
+                                h_s = tf.pad(
+                                    h_s,
+                                    [
+                                        [c_lo, nsyst_need - c_hi],
+                                        [c_lo, nsyst_need - c_hi],
+                                    ],
+                                )
+                            H_ss = H_ss + h_s
+                            del h_s
+                        else:
+                            E_p, D_p = _proc_slopes(p)
+                            if not use_fast_einsum:
+                                J_v = J_v + sv_bp[:, p : p + 1] * E_p
+                                if has_zv and self.proc_has_zv[p]:
+                                    J_c = J_c + sc_bp[:, p : p + 1] * E_p
+                            if need_hss_p:
+                                if arows is not None and D_p is None:
+                                    E_r = tf.gather(E_p, arows, axis=0)
+                                    a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
+                                    H_ss = H_ss + tf.matmul(
+                                        E_r, E_r * a_r, transpose_a=True
+                                    )
+                                    del E_r, a_r, E_p
+                                else:
+                                    H_ss = H_ss + tf.matmul(
+                                        E_p,
+                                        E_p * a_bp[:, p : p + 1],
+                                        transpose_a=True,
+                                    )
+                                    del E_p
+                                if D_p is not None and fitter.mcstat_fold_bound > 0.0:
+                                    H_ss = H_ss + tf.matmul(
+                                        D_p,
+                                        D_p * (a_bp[:, p : p + 1] * b2[:, p : p + 1]),
+                                        transpose_a=True,
+                                    )
+                                del D_p
+                            else:
+                                del E_p, D_p
+
+                    if d2_asym is not None and not gauss_newton:
+                        l1_p = logk_term[:, p, 1, :nsyst_need]
+                        if fold_bound_base is not None and self.proc_has_fold_diff[p]:
+                            l1_f = logk_full[:, p, 1, :nsyst_need]
+                            l1_eff = l1_f + b1[:, p : p + 1] * (l1_p - l1_f)
+                        else:
+                            l1_eff = l1_p
+                        diag_extra = diag_extra + tf.reduce_sum(
+                            a_bp[:, p : p + 1] * l1_eff, axis=0
+                        )
 
             if has_zv:
                 H_ss = (
                     H_ss
                     + tf.matmul(
-                        J_v, J_v * w_vv[:, None] + J_c * w_vc[:, None], transpose_a=True
+                        J_v,
+                        J_v * w_vv_eff[:, None] + J_c * w_vc_eff[:, None],
+                        transpose_a=True,
                     )
                     + tf.matmul(
-                        J_c, J_v * w_vc[:, None] + J_c * w_cc[:, None], transpose_a=True
+                        J_c,
+                        J_v * w_vc_eff[:, None] + J_c * w_cc_eff[:, None],
+                        transpose_a=True,
                     )
                 )
             else:
-                H_ss = H_ss + tf.matmul(J_v, J_v * w_vv[:, None], transpose_a=True)
+                H_ss = H_ss + tf.matmul(J_v, J_v * w_vv_eff[:, None], transpose_a=True)
 
-            if d2_asym is not None:
+            if d2_asym is not None and not gauss_newton:
                 H_ss = tf.linalg.set_diag(
                     H_ss, tf.linalg.diag_part(H_ss) + diag_extra * d2_asym[:nsyst_need]
                 )
@@ -961,23 +988,22 @@ class DirectHessianBuilder:
             if has_zv:
                 is_c_m = tf.cast(tf.gather(zv_mask[:, p_idx], bin_idx_m), dtype)
                 is_v_m = 1.0 - is_c_m
-                w_vv_m = tf.gather(w_vv, bin_idx_m)
-                w_vc_m = tf.gather(w_vc, bin_idx_m)
-                w_cc_m = tf.gather(w_cc, bin_idx_m)
+                w_vv_m = tf.gather(w_vv_eff, bin_idx_m)
+                w_vc_m = tf.gather(w_vc_eff, bin_idx_m)
+                w_cc_m = tf.gather(w_cc_eff, bin_idx_m)
                 w_aa_m = (
                     is_v_m * w_vv_m + 2.0 * is_v_m * is_c_m * w_vc_m + is_c_m * w_cc_m
                 )
                 w_av_m = is_v_m * w_vv_m + is_c_m * w_vc_m
                 w_ac_m = is_v_m * w_vc_m + is_c_m * w_cc_m
             else:
-                w_aa_m = tf.gather(w_vv, bin_idx_m)
+                w_aa_m = tf.gather(w_vv_eff, bin_idx_m)
                 w_av_m = w_aa_m
                 w_ac_m = None
 
-            H_aa_m = (
-                tf.matmul(J_mu_m, J_mu_m * w_aa_m[:, :, None], transpose_a=True)
-                + H_2nd_m
-            )
+            H_aa_m = tf.matmul(J_mu_m, J_mu_m * w_aa_m[:, :, None], transpose_a=True)
+            if not gauss_newton:
+                H_aa_m = H_aa_m + H_2nd_m
 
             if nsyst_need > 0:
                 Jv_m = tf.gather(J_v, bin_idx_m)
@@ -985,7 +1011,7 @@ class DirectHessianBuilder:
                 if has_zv:
                     Jc_m = tf.gather(J_c, bin_idx_m)
                     rhs_m = rhs_m + Jc_m * w_ac_m[:, :, None]
-                if log_normal:
+                if log_normal and not gauss_newton:
                     E_p0, _ = _proc_slopes(p_idx)
                     Ep_m = tf.gather(E_p0, bin_idx_m)
                     rhs_m = rhs_m + Ep_m * g_m[:, :, None]
@@ -1006,7 +1032,9 @@ class DirectHessianBuilder:
             return None, None, H_ss
         return H_ss
 
-    def shard_hessian_parts(self, profile=True, stat_only_nstat=None):
+    def shard_hessian_parts(
+        self, profile=True, stat_only_nstat=None, gauss_newton=False
+    ):
         """Compute local (H_aa, H_as, H_ss) for a single bin shard (no prior/reg)."""
         fitter = self.fitter
         nbins = fitter.indata.nbins
@@ -1044,10 +1072,13 @@ class DirectHessianBuilder:
             stat_only_nstat=stat_only_nstat,
             return_parts=True,
             use_row_filter=True,
+            gauss_newton=bool(gauss_newton),
         )
 
-    def _compute_hessian_impl(self, profile, stat_only_nstat=None, meat=False):
-        """Full objective Hessian (ordinary, k-fold jackknife, or full-sample meat)."""
+    def _compute_hessian_impl(
+        self, profile, stat_only_nstat=None, meat=False, gauss_newton=False
+    ):
+        """Full objective Hessian (ordinary, k-fold jackknife, meat, or Gauss-Newton)."""
         fitter = self.fitter
         nbins = fitter.indata.nbins
         nproc = fitter.indata.nproc
@@ -1067,7 +1098,7 @@ class DirectHessianBuilder:
         logk_full = fitter.logk[:nbins]
         norm_full = fitter.indata.norm[:nbins]
 
-        if meat or not fitter._fold_debias_active():
+        if meat or gauss_newton or not fitter._fold_debias_active():
             comp_w = 1.0 if (meat and fitter.mcstat_bb_vref is not None) else 0.0
             H = self._single_term_hessian(
                 all_params,
@@ -1083,6 +1114,7 @@ class DirectHessianBuilder:
                 comp_weight=comp_w,
                 comp_meat=meat,
                 use_row_filter=True,
+                gauss_newton=bool(gauss_newton),
             )
         else:
             w_full, w_A, w_B = fitter.jackknife_weights
@@ -1189,8 +1221,10 @@ class DirectHessianBuilder:
                 return False
         return True
 
-    def hessian(self, profile=True):
-        return self._compute_hessian_impl(profile=bool(profile))
+    def hessian(self, profile=True, gauss_newton=False):
+        return self._compute_hessian_impl(
+            profile=bool(profile), gauss_newton=bool(gauss_newton)
+        )
 
     def hessian_stat_block(self, nstat, profile=False):
         return self._compute_hessian_impl(
@@ -1803,7 +1837,7 @@ class ShardedDirectHessianBuilder:
             )
         return tuple(aux)
 
-    def _compute_hessian(self, profile=True, stat_only_nstat=None):
+    def _compute_hessian(self, profile=True, stat_only_nstat=None, gauss_newton=False):
         from rabbit.sharding import _BLINDING_OFFSET_ATTRS
 
         fitter = self.fitter
@@ -1826,7 +1860,9 @@ class ShardedDirectHessianBuilder:
                     for k, name in enumerate(_BLINDING_OFFSET_ATTRS, start=1):
                         setattr(shard.blinding, name, tf.identity(aux[k]))
                 return builder.shard_hessian_parts(
-                    profile=profile, stat_only_nstat=stat_only_nstat
+                    profile=profile,
+                    stat_only_nstat=stat_only_nstat,
+                    gauss_newton=gauss_newton,
                 )
 
         n_shards = len(fitter.shards)
@@ -1884,8 +1920,10 @@ class ShardedDirectHessianBuilder:
                 H = H * fmask[:, None] * fmask[None, :]
             return H
 
-    def hessian(self, profile=True):
-        return self._compute_hessian(profile=bool(profile))
+    def hessian(self, profile=True, gauss_newton=False):
+        return self._compute_hessian(
+            profile=bool(profile), gauss_newton=bool(gauss_newton)
+        )
 
     def hessian_stat_block(self, nstat, profile=False):
         return self._compute_hessian(profile=bool(profile), stat_only_nstat=int(nstat))

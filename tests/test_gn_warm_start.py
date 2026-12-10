@@ -1,0 +1,229 @@
+"""Tests for Gauss-Newton Hessian mode and optional two-stage --gnWarmStart."""
+
+import tempfile
+
+import numpy as np
+import pytest
+import tensorflow as tf
+
+from rabbit import fitter, inputdata, parsing
+from rabbit.param_models.helpers import load_model
+from tests.test_sharded_direct_hessian import (
+    _make_multichannel_abcd_tensor,
+    _QuadraticParamRegularizer,
+)
+from tests.test_sparse_fit import make_options, make_test_tensor
+
+
+def _build_abcd_fitter(tmpdir, symmetric=True, ndevices=1, **opt_kw):
+    fname = _make_multichannel_abcd_tensor(tmpdir, symmetric=symmetric)
+    indata = inputdata.FitInputData(fname, host_memory=ndevices > 1)
+    pm = load_model("SmoothExtendedABCDIsoMT", indata, "order:1", "Fake", "ch_w")
+    opts = make_options(nDevices=ndevices, **opt_kw)
+    f = fitter.make_fitter(indata, pm, opts, do_blinding=False)
+    f.set_nobs(indata.data_obs)
+    nmodel = pm.nparams
+    reg = _QuadraticParamRegularizer(
+        indata.dtype,
+        indices=[nmodel, nmodel + 2, nmodel + 5],
+        weights=[2.5, 4.0, 1.5],
+    )
+    f.regularizers = [reg]
+    f.arm_regularizers()
+    return f
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+@pytest.mark.parametrize("ndevices", [1, 2])
+def test_gauss_newton_matches_exact_at_zero_residual_and_is_psd_far_away(
+    symmetric, ndevices
+):
+    """At zero residual (Asimov at current point) H_GN == H_exact; far from the
+    minimum H_GN remains symmetric positive semidefinite even when H_exact is
+    indefinite."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        f = _build_abcd_fitter(tmpdir, symmetric=symmetric, ndevices=ndevices)
+        dh = f._get_direct_hessian()
+        assert dh is not None
+
+        # Set data equal to predicted expectation at current x so all residuals g_p == 0
+        if ndevices == 1:
+            nexp_asimov = f.expected_yield(full=False)
+        else:
+            with tf.device("/CPU:0"):
+                nexp_asimov = f.expected_yield(full=False)
+        f.set_nobs(nexp_asimov)
+        if f.bbstat.enabled:
+            f.bbstat.beta0_default_assign()
+            f.bbstat.beta_default_assign()
+
+        H_exact = dh.hessian(profile=True, gauss_newton=False).numpy()
+        H_gn = dh.hessian(profile=True, gauss_newton=True).numpy()
+        np.testing.assert_allclose(H_gn, H_exact, rtol=1e-10, atol=1e-10)
+
+        # Far-off perturbation: H_GN must remain symmetric PSD
+        rng = np.random.default_rng(42)
+        f.set_nobs(f.indata.data_obs)
+        f.x.assign(f.x.numpy() + 1.5 * rng.standard_normal(f.x.shape[0]))
+        H_gn_far = dh.hessian(profile=True, gauss_newton=True).numpy()
+        np.testing.assert_allclose(H_gn_far, H_gn_far.T, rtol=1e-12, atol=1e-12)
+        min_eig = float(np.linalg.eigvalsh(H_gn_far).min())
+        assert min_eig >= -1e-10, f"H_GN is not PSD: min eig = {min_eig}"
+
+
+@pytest.mark.parametrize("method", ["tf-trust-exact", "trust-exact"])
+@pytest.mark.parametrize("ndevices", [1, 2])
+def test_gn_warm_start_converges_to_exact_minimum_and_caches_exact_hessian(
+    method, ndevices
+):
+    """Two-stage --gnWarmStart executes both GN and exact stages, converges to
+    the same minimum as pure exact Newton, and caches only the Stage 2 exact
+    Hessian for postfit reuse."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        f_ref = _build_abcd_fitter(
+            tmpdir, symmetric=True, ndevices=ndevices, minimizerMethod=method
+        )
+        f_gn = _build_abcd_fitter(
+            tmpdir,
+            symmetric=True,
+            ndevices=ndevices,
+            minimizerMethod=method,
+            gnWarmStart=True,
+            gnWarmStartGtol=1.0,
+            gnWarmStartMaxiter=30,
+        )
+
+        # Start noticeably away from the minimum so Stage 1 does real work
+        rng = np.random.default_rng(9)
+        x0 = f_ref.x.numpy() + 0.4 * rng.standard_normal(f_ref.x.shape[0])
+        f_ref.x.assign(x0)
+        f_gn.x.assign(x0)
+
+        # Track GN vs exact calls on f_gn
+        dh = f_gn._get_direct_hessian()
+        orig_hess = dh.hessian
+        calls = {"gn": 0, "exact": 0}
+
+        def _counting_hess(profile=True, gauss_newton=False):
+            calls["gn" if gauss_newton else "exact"] += 1
+            return orig_hess(profile=profile, gauss_newton=gauss_newton)
+
+        dh.hessian = _counting_hess
+        try:
+            f_ref.minimize()
+            f_gn.minimize()
+        finally:
+            dh.hessian = orig_hess
+
+        assert calls["gn"] >= 1, "Stage 1 Gauss-Newton did not run"
+        assert calls["exact"] >= 1, "Stage 2 exact Newton did not run"
+
+        np.testing.assert_allclose(
+            float(f_gn.loss_val()), float(f_ref.loss_val()), rtol=1e-9, atol=1e-9
+        )
+        np.testing.assert_allclose(
+            f_gn.x.numpy(), f_ref.x.numpy(), rtol=1e-5, atol=1e-5
+        )
+
+        # Postfit Hessian (reused from Stage 2 cache for tf-trust-exact) must match exact
+        _, g_post, H_post = f_gn.loss_val_grad_hess(profile=True)
+        H_exact_fresh = dh.hessian(profile=True, gauss_newton=False)
+        np.testing.assert_allclose(
+            H_post.numpy(), H_exact_fresh.numpy(), rtol=1e-11, atol=1e-11
+        )
+        assert float(np.linalg.norm(g_post.numpy())) < 1e-6
+
+
+def test_gn_warm_start_with_frozen_params_and_preconditioning():
+    """--gnWarmStart works cleanly with --freezeParameters and --precondition."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        f_ref = _build_abcd_fitter(
+            tmpdir,
+            symmetric=True,
+            ndevices=1,
+            minimizerMethod="tf-trust-exact",
+            precondition=True,
+        )
+        f_gn = _build_abcd_fitter(
+            tmpdir,
+            symmetric=True,
+            ndevices=1,
+            minimizerMethod="tf-trust-exact",
+            precondition=True,
+            gnWarmStart=True,
+            gnWarmStartGtol=1.0,
+            gnWarmStartMaxiter=30,
+        )
+        raw_last = f_ref.parms[-1]
+        freeze_name = (
+            raw_last.decode() if isinstance(raw_last, bytes) else str(raw_last)
+        )
+        f_ref.freeze_params([freeze_name])
+        f_gn.freeze_params([freeze_name])
+        assert len(f_ref.frozen_params) == 1
+        assert len(f_gn.frozen_params) == 1
+
+        rng = np.random.default_rng(13)
+        x0 = f_ref.x.numpy() + 0.3 * rng.standard_normal(f_ref.x.shape[0])
+        f_ref.x.assign(x0)
+        f_gn.x.assign(x0)
+
+        f_ref.minimize()
+        f_gn.minimize()
+
+        # Frozen coordinate stayed fixed and floating minimum matches
+        assert np.isclose(f_gn.x.numpy()[-1], x0[-1], rtol=0.0, atol=1e-14)
+        np.testing.assert_allclose(
+            float(f_gn.loss_val()), float(f_ref.loss_val()), rtol=1e-9, atol=1e-9
+        )
+        np.testing.assert_allclose(
+            f_gn.x.numpy(), f_ref.x.numpy(), rtol=1e-5, atol=1e-5
+        )
+
+
+def test_gn_warm_start_degrades_gracefully_when_unsupported():
+    """Unsupported methods (e.g. trust-krylov) or models without direct Hessian
+    warn and still converge cleanly via the standard minimizer."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = make_test_tensor(tmpdir)
+        indata = inputdata.FitInputData(fname)
+        pm = load_model("Mu", indata)  # non-ABCD -> no direct Hessian
+
+        for method in ("trust-krylov", "tf-trust-exact"):
+            opts = make_options(minimizerMethod=method, gnWarmStart=True)
+            f = fitter.make_fitter(indata, pm, opts, do_blinding=False)
+            f.set_nobs(indata.data_obs)
+            f.minimize()
+            _, g = f.loss_val_grad()
+            assert float(np.linalg.norm(g.numpy())) < 1e-5
+
+
+def test_gn_warm_start_cli_parsing_and_validation():
+    """CLI parser exposes --gnWarmStart options and Fitter validates ranges."""
+    parser = parsing.common_parser()
+    args = parser.parse_args(
+        [
+            "dummy.hdf5",
+            "--gnWarmStart",
+            "--gnWarmStartGtol",
+            "0.25",
+            "--gnWarmStartMaxiter",
+            "80",
+        ]
+    )
+    assert args.gnWarmStart is True
+    assert args.gnWarmStartGtol == pytest.approx(0.25)
+    assert args.gnWarmStartMaxiter == 80
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = make_test_tensor(tmpdir)
+        indata = inputdata.FitInputData(fname)
+        pm = load_model("Mu", indata)
+        with pytest.raises(ValueError, match="gnWarmStartGtol"):
+            fitter.make_fitter(
+                indata, pm, make_options(gnWarmStartGtol=-1.0), do_blinding=False
+            )
+        with pytest.raises(ValueError, match="gnWarmStartMaxiter"):
+            fitter.make_fitter(
+                indata, pm, make_options(gnWarmStartMaxiter=0), do_blinding=False
+            )
