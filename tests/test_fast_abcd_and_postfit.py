@@ -241,3 +241,72 @@ def test_stat_block_impacts_and_fast_global_impacts_match_reference(tmp_path):
     np.testing.assert_allclose(
         np.asarray(gimp_grp_hvp), np.asarray(gimp_grp_jac), rtol=1e-12, atol=1e-12
     )
+
+    # Pin vectorized _grouped_columns directly against explicit numpy sqrt(sum)
+    from rabbit.impacts import global_impacts
+
+    rng_g = np.random.default_rng(7)
+    raw_sq = rng_g.uniform(0.1, 2.0, size=(4, 6))
+    groups = [[0, 2, 5], [1, 3], [0, 4]]
+    got_g = np.asarray(global_impacts._grouped_columns(tf.constant(raw_sq), groups))
+    ref_g = np.stack([np.sqrt(raw_sq[:, g].sum(axis=1)) for g in groups], axis=1)
+    np.testing.assert_allclose(got_g, ref_g, rtol=1e-14, atol=1e-14)
+
+
+def test_cov_twohalf_sandwich_frozen_params_does_not_reuse_stale_cov(tmp_path):
+    from tests.test_sparse_fit import make_options
+
+    ax = hist.axis.Regular(4, 0.0, 4.0, name="x")
+    ax_f = hist.axis.Integer(0, 2, name="mcfold", flow=False)
+    rng = np.random.default_rng(55)
+    sig_f = rng.uniform(40.0, 80.0, size=(4, 2))
+    bkg_f = rng.uniform(10.0, 20.0, size=(4, 2))
+
+    def _fh(arr):
+        h = hist.Hist(ax, ax_f, storage=hist.storage.Weight())
+        h.values()[...] = arr
+        h.variances()[...] = arr * 0.2
+        return h
+
+    tw = tensorwriter.TensorWriter(sparse=False)
+    tw.add_channel([ax], "ch0")
+    h_data = hist.Hist(ax, storage=hist.storage.Weight())
+    h_data.values()[...] = sig_f.sum(1) + bkg_f.sum(1)
+    h_data.variances()[...] = h_data.values()
+    tw.add_data(h_data, "ch0")
+    tw.add_process(_fh(sig_f), "Sig", "ch0", signal=True, fold_axis="mcfold")
+    tw.add_process(_fh(bkg_f), "Bkg", "ch0", fold_axis="mcfold")
+    tw.add_norm_systematic("sig_norm", "Sig", "ch0", 1.05)
+    tw.add_norm_systematic("bkg_norm", "Bkg", "ch0", 1.08)
+    path = tmp_path / "frozen_sandwich.hdf5"
+    tw.write(outfolder=str(path.parent), outfilename=path.name)
+
+    indata = inputdata.FitInputData(str(path), None)
+    pm = pmh.load_models([["Mu"]], indata)
+    opts = make_options(
+        mcStatDebias="kfold",
+        binByBinStatType="gamma",
+        freezeParameters=["bkg_norm"],
+    )
+    f = rfitter.Fitter(indata, pm, opts, do_blinding=False)
+    f.set_nobs(indata.data_obs, variances=indata.data_var)
+    f.defaultassign()
+
+    # Poison f.cov with non-zero off-diagonal entries to mimic a previously
+    # assigned full covariance before calling edmval_cov with a frozen param.
+    npar = int(f.x.shape[0])
+    f.cov.assign(tf.constant(np.full((npar, npar), 7.0), dtype=indata.dtype))
+    _, grad, bread = f.loss_val_grad_hess()
+    _, cov_curv = f.edmval_cov(grad, bread)
+    # Give the frozen diagonal a non-zero curvature so inv(bread_reg) exists
+    # while cov_curv still differs from inv(bread_reg) via stale frozen entries.
+    bread_np = np.asarray(bread).copy()
+    for idx in np.where(f.frozen_params_mask.numpy())[0]:
+        bread_np[idx, idx] = 1.0
+    bread_reg = tf.constant(bread_np, dtype=indata.dtype)
+
+    # With a frozen parameter, mcstat_reported_cov must NOT pass stale cov_curv
+    # as Ainv; it must match cov_twohalf_sandwich(bread_reg, Ainv=None).
+    rep = np.asarray(f.mcstat_reported_cov(bread_reg, cov_curv, covMode="observed"))
+    ref = np.asarray(f.cov_twohalf_sandwich(bread_reg, covMode="observed", Ainv=None))
+    np.testing.assert_allclose(rep, ref, rtol=1e-13, atol=1e-13)

@@ -2907,7 +2907,11 @@ class Fitter:
             return self.cov_dataprop_sandwich(cov_curv)
         if self.mcStatDebias == "continuousM":
             return self.cov_mcstat_sandwich(bread)
-        return self.cov_twohalf_sandwich(bread, covMode=covMode, Ainv=cov_curv)
+        return self.cov_twohalf_sandwich(
+            bread,
+            covMode=covMode,
+            Ainv=cov_curv if len(self.frozen_params) == 0 else None,
+        )
 
     def mcstat_postfit_covariances(self, grad, hess):
         """(edmval, bread, curvature covariance, reported covariance) at the
