@@ -59,6 +59,196 @@ def _get_global_indices(indata, channel_dict):
     return start + local_indices
 
 
+def _build_abcd_column_plan(
+    indata, proc_idx, region_channels, active_nonfull, idx_map, smoothing_axis=None
+):
+    """Precompute a scatter-free, gather-free layout plan for ABCD rnorm assembly.
+
+    Under TF op determinism + XLA on GPU, both ``tf.tensor_scatter_nd_update``
+    and ``tf.gather``'s backward pass serialize onto a single GPU thread
+    (~200 ms per forward call on a 17k-bin WMass tensor).  Assembling the
+    single modified process column from ``tf.stack`` / ``tf.reshape`` /
+    ``tf.transpose`` / ``tf.concat`` avoids scatter and gather in forward,
+    first-order backward, and second-order (HVP) graphs alike, and also
+    eliminates the ``ScatterNd`` pfor ``while_loop`` fallback during batched
+    Hessian assembly.
+
+    Returns a dict ``{False: plan_nonfull, True: plan_full}`` where each entry
+    is either a list of channel/gap segments or ``None`` (fall back to
+    ``tf.tensor_scatter_nd_update`` for heterogeneous region layouts).
+    """
+    plans = {}
+    for full in (False, True):
+        nbins = indata.nbinsfull if full else indata.nbins
+        active_regions = [r for r in region_channels if (full or active_nonfull[r])]
+        if not active_regions:
+            plans[full] = []
+            continue
+
+        by_channel = {}
+        for r in active_regions:
+            ch_name, axis_sel = next(iter(region_channels[r].items()))
+            by_channel.setdefault(ch_name, []).append((r, axis_sel))
+
+        ch_entries = []
+        ok = True
+        for ch_name, reg_list in by_channel.items():
+            info = indata.channel_info[ch_name]
+            axes = info["axes"]
+            start, stop = int(info["start"]), int(info["stop"])
+            if start < 0 or stop > nbins:
+                ok = False
+                break
+            nd = len(axes)
+            ax_names = [a.name for a in axes]
+            ax_sizes = [int(a.size) for a in axes]
+
+            # Every region in the same channel must fix the same set of axes.
+            sel_pos_ref = None
+            cell_regions = {}
+            for r, axis_sel in reg_list:
+                sel_pos = tuple(sorted(ax_names.index(k) for k in axis_sel))
+                if sel_pos_ref is None:
+                    sel_pos_ref = sel_pos
+                elif sel_pos != sel_pos_ref:
+                    ok = False
+                    break
+                key = tuple(int(axis_sel[ax_names[p]]) % ax_sizes[p] for p in sel_pos)
+                if key in cell_regions:
+                    ok = False
+                    break
+                cell_regions[key] = r
+            if not ok:
+                break
+
+            sel_pos = sel_pos_ref
+            free_pos = [p for p in range(nd) if p not in sel_pos]
+            if smoothing_axis is not None:
+                smooth_pos = ax_names.index(smoothing_axis)
+                if smooth_pos not in free_pos:
+                    ok = False
+                    break
+                free_pos = [p for p in free_pos if p != smooth_pos] + [smooth_pos]
+
+            sel_shape = tuple(ax_sizes[p] for p in sel_pos)
+            free_shape = tuple(ax_sizes[p] for p in free_pos)
+            src_order = list(sel_pos) + list(free_pos)
+            perm = tuple(src_order.index(p) for p in range(nd))
+
+            cell_map = (
+                [
+                    cell_regions.get(combo, None)
+                    for combo in itertools.product(*(range(s) for s in sel_shape))
+                ]
+                if sel_shape
+                else [cell_regions.get((), None)]
+            )
+
+            ch_entries.append((start, stop, sel_shape, free_shape, perm, cell_map))
+
+        if not ok:
+            plans[full] = None
+            continue
+
+        ch_entries.sort(key=lambda e: e[0])
+        # Verify non-overlapping channels and exact index agreement with idx_map.
+        prev_stop = 0
+        for e in ch_entries:
+            if e[0] < prev_stop:
+                ok = False
+                break
+            prev_stop = e[1]
+        if not ok:
+            plans[full] = None
+            continue
+
+        # Exact numpy index verification against idx_map at construction time.
+        check_col = np.full(nbins, -1, dtype=np.int64)
+        reg_offsets = {}
+        cur = 0
+        for r in active_regions:
+            n_r = len(idx_map[r])
+            reg_offsets[r] = (cur, n_r)
+            cur += n_r
+        expected_col = np.full(nbins, -1, dtype=np.int64)
+        for r in active_regions:
+            off, n_r = reg_offsets[r]
+            for k, (b_idx, p_idx) in enumerate(idx_map[r]):
+                if p_idx != proc_idx:
+                    ok = False
+                    break
+                expected_col[b_idx] = off + k
+            if not ok:
+                break
+        if ok:
+            for start, stop, sel_shape, free_shape, perm, cell_map in ch_entries:
+                cells = []
+                for r in cell_map:
+                    if r is None:
+                        cells.append(np.full(free_shape, -1, dtype=np.int64))
+                    else:
+                        off, n_r = reg_offsets[r]
+                        cells.append(
+                            np.arange(off, off + n_r, dtype=np.int64).reshape(
+                                free_shape
+                            )
+                        )
+                if sel_shape:
+                    arr = np.stack(cells, axis=0).reshape(sel_shape + free_shape)
+                else:
+                    arr = cells[0]
+                if perm != tuple(range(len(perm))):
+                    arr = np.transpose(arr, perm)
+                check_col[start:stop] = arr.reshape(-1)
+            if not np.array_equal(check_col, expected_col):
+                ok = False
+
+        plans[full] = ch_entries if ok else None
+    return plans
+
+
+def _assemble_abcd_rnorm(plan, region_vals, nbins, nproc, proc_idx, dtype):
+    """Assemble ``[nbins, nproc]`` rnorm without scatter or gather ops."""
+    if not plan:
+        return tf.ones([nbins, nproc], dtype=dtype)
+
+    segments = []
+    pos = 0
+    for start, stop, sel_shape, free_shape, perm, cell_map in plan:
+        if start > pos:
+            segments.append(tf.ones([start - pos], dtype=dtype))
+        ones_cell = None
+        cells = []
+        for r in cell_map:
+            if r is None:
+                if ones_cell is None:
+                    ones_cell = tf.ones(free_shape, dtype=dtype)
+                cells.append(ones_cell)
+            else:
+                cells.append(tf.reshape(region_vals[r], free_shape))
+        if sel_shape:
+            block = tf.reshape(tf.stack(cells, axis=0), sel_shape + free_shape)
+        else:
+            block = cells[0]
+        if perm != tuple(range(len(perm))):
+            block = tf.transpose(block, perm)
+        segments.append(tf.reshape(block, [stop - start]))
+        pos = stop
+    if pos < nbins:
+        segments.append(tf.ones([nbins - pos], dtype=dtype))
+
+    col = segments[0] if len(segments) == 1 else tf.concat(segments, axis=0)
+    col = col[:, None]
+
+    parts = []
+    if proc_idx > 0:
+        parts.append(tf.ones([nbins, proc_idx], dtype=dtype))
+    parts.append(col)
+    if proc_idx + 1 < nproc:
+        parts.append(tf.ones([nbins, nproc - 1 - proc_idx], dtype=dtype))
+    return parts[0] if len(parts) == 1 else tf.concat(parts, axis=1)
+
+
 def _build_param_names(process, ch_name, axes, axis_sel, shape):
     """Build parameter name strings for each selected bin of a region.
 
@@ -197,6 +387,14 @@ class ABCD(ParamModel):
             r: bool(all(int(i) < indata.nbins for i in idxs))
             for r, idxs in zip("ABCD", [idx_A, idx_B, idx_C, idx_D])
         }
+        self._proc_idx = proc_idx
+        self._column_plan = _build_abcd_column_plan(
+            indata,
+            proc_idx,
+            {"A": channel_A, "B": channel_B, "C": channel_C, "D": channel_D},
+            self._active_nonfull,
+            self._idx,
+        )
 
         # Build parameter names: a_i for A, b_i for B, c_i for C
         names = []
@@ -303,6 +501,17 @@ class ABCD(ParamModel):
             d = d * self.mc_factor_D
 
         nbins = self.indata.nbinsfull if full else self.indata.nbins
+        plan = self._column_plan[bool(full)]
+        if plan is not None:
+            return _assemble_abcd_rnorm(
+                plan,
+                {"A": a, "B": b, "C": c, "D": d},
+                nbins,
+                self.indata.nproc,
+                self._proc_idx,
+                self.indata.dtype,
+            )
+
         rnorm = tf.ones([nbins, self.indata.nproc], dtype=self.indata.dtype)
 
         # Python-level control flow resolved at @tf.function trace time
