@@ -266,6 +266,13 @@ def test_tf_trust_exact_caches_and_invalidates_final_hessian(tmp_path):
     dh = f._get_direct_hessian()
     assert _rel_fro(hess_moved, dh.hessian(profile=True)) < 1e-14
 
+    # Changing regularization strength tau must change the cache tag
+    f.minimize()
+    tag_before = f._hess_cache_tag(profile=True)
+    f.tau.assign(f.tau.numpy() + 0.5)
+    assert f._hess_cache_tag(profile=True) != tag_before
+    f._cached_fit_hess = None
+
     # Changing varnobs on a chisq fit must invalidate a cached entry
     opts_chi2 = make_options(
         chisqFit=True,

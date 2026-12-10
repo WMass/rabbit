@@ -518,8 +518,7 @@ class DirectHessianBuilder:
                 tf.transpose(H_aa_6d, [1, 0, 2, 4, 3, 5]), [nmodel, nmodel]
             )
         else:
-            # Very large n_outer (unsmoothed ABCD): scatter diagonal blocks
-            D = n_free_reg * nc
+            # Very large n_outer (unsmoothed ABCD): build block-diagonal operator
             H_aa_blk = tf.linalg.LinearOperatorBlockDiag(
                 [tf.linalg.LinearOperatorFullMatrix(H_aa_m[m]) for m in range(n_outer)]
             ).to_dense()
