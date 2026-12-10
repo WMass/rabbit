@@ -253,8 +253,14 @@ def test_sharded_direct_hessian_with_abcd_and_regularizer(ndevices, symmetric):
             Hn_dir.numpy(), H1_ref.numpy(), rtol=1e-10, atol=1e-10
         )
 
-        _, _, H1_nobbb = f1._loss_val_grad_hess_jacobian(profile=False)
-        _, _, Hn_nobbb = fn.loss_val_grad_hess(profile=False)
+        v1_nobbb, g1_nobbb, H1_nobbb = f1._loss_val_grad_hess_jacobian(profile=False)
+        vn_nobbb, gn_nobbb, Hn_nobbb = fn.loss_val_grad_hess(profile=False)
+        np.testing.assert_allclose(
+            float(vn_nobbb), float(v1_nobbb), rtol=1e-11, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            gn_nobbb.numpy(), g1_nobbb.numpy(), rtol=1e-11, atol=1e-11
+        )
         np.testing.assert_allclose(
             Hn_nobbb.numpy(), H1_nobbb.numpy(), rtol=1e-10, atol=1e-10
         )
@@ -359,3 +365,26 @@ def test_sharded_tf_trust_exact_reuses_cached_fit_hess():
         np.testing.assert_allclose(float(v_c), float(v_r), rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(g_c.numpy(), g_r.numpy(), rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(H_c.numpy(), H_r.numpy(), rtol=1e-12, atol=1e-12)
+
+
+def test_regularizer_direct_hessian_signature_gate():
+    """Regularizer Hessian admission requires an n_out parameter (or **kwargs)."""
+    from rabbit.direct_hessian import _regularizer_supports_direct_hessian
+
+    class _NoNOutReg(Regularizer):
+        needs_observables = False
+
+        def compute_nll_penalty_hessian(self, params):
+            return tf.zeros((int(params.shape[0]), int(params.shape[0])))
+
+    class _KwargsReg(Regularizer):
+        needs_observables = False
+
+        def compute_nll_penalty_hessian(self, params, **kwargs):
+            return tf.zeros((int(params.shape[0]), int(params.shape[0])))
+
+    assert not _regularizer_supports_direct_hessian(_NoNOutReg(None, tf.float64))
+    assert _regularizer_supports_direct_hessian(_KwargsReg(None, tf.float64))
+    assert _regularizer_supports_direct_hessian(
+        _QuadraticParamRegularizer(tf.float64, [0], [1.0])
+    )
