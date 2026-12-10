@@ -1106,13 +1106,13 @@ class MultiDeviceFitter(Fitter):
             O(npar) batched HVPs), falling back to sharded batched HVPs for
             unsupported models.
             """
-            if profile:
-                cached = getattr(self, "_cached_final_hess", None)
-                if cached is not None:
-                    tag, val, grad, hess = cached
-                    if tag == self._hess_cache_tag():
-                        return val, grad, hess
-                    self._cached_final_hess = None
+            cached = self.__dict__.get("_cached_fit_hess")
+            if cached is not None:
+                tag, val_c, grad_c, hess_c = cached
+                if tag == self._hess_cache_tag(profile):
+                    self._cached_fit_hess = None
+                    return val_c, grad_c, hess_c
+                self._cached_fit_hess = None
             dh = self._get_direct_hessian()
             if dh is not None:
                 val, grad = self.loss_val_grad()
