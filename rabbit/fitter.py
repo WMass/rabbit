@@ -5552,6 +5552,7 @@ class Fitter:
             self.nobs.numpy().tobytes(),
             self.varnobs.numpy().tobytes() if self.varnobs is not None else b"",
             self.x0.numpy().tobytes(),
+            self.tau.numpy().tobytes(),
             self.bbstat.beta0.numpy().tobytes() if self.bbstat.enabled else b"",
             self.mcstat_asimov_g0.numpy().tobytes() if asimov_on else b"",
             self.mcstat_asimov_x0.numpy().tobytes() if asimov_on else b"",
