@@ -5542,14 +5542,19 @@ class Fitter:
 
     def _hess_cache_tag(self, profile):
         """Lightweight fingerprint invalidating _cached_fit_hess if state changed."""
+        asimov_on = bool(getattr(self, "_mcstat_asimov_on", False))
         return (
             bool(profile),
             bool(self._mcstat_debias_suspended),
+            asimov_on,
             tuple(int(i) for i in np.atleast_1d(self.frozen_indices)),
             self.x.numpy().tobytes(),
             self.nobs.numpy().tobytes(),
+            self.varnobs.numpy().tobytes() if self.varnobs is not None else b"",
             self.x0.numpy().tobytes(),
             self.bbstat.beta0.numpy().tobytes() if self.bbstat.enabled else b"",
+            self.mcstat_asimov_g0.numpy().tobytes() if asimov_on else b"",
+            self.mcstat_asimov_x0.numpy().tobytes() if asimov_on else b"",
         )
 
     def loss_val_grad_hess(self, profile=True):
@@ -6443,11 +6448,13 @@ class Fitter:
                     logger.debug(ex)
                 else:
                     xval = floating.embed(res["x"])
-                    self.minimizer_result = floating.embed_result(res)
-                    # Reuse the final dense Hessian from tf-trust-exact when
-                    # unpreconditioned and no parameters are frozen (same
-                    # physical coordinates as postfit loss_val_grad_hess).
+                    # Pop before embed_result so the copied OptimizeResult under
+                    # --freezeParameters does not retain the dense Hessian tensor.
                     final_hs = res.pop("_final_hess_state", None)
+                    self.minimizer_result = floating.embed_result(res)
+                    # Reuse the final dense Hessian from exact trust-region
+                    # methods when unpreconditioned and no parameters are frozen
+                    # (same physical coordinates as postfit loss_val_grad_hess).
                     if (
                         final_hs is not None
                         and not pc_cell[0].enabled
