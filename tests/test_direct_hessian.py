@@ -265,3 +265,103 @@ def test_tf_trust_exact_caches_and_invalidates_final_hessian(tmp_path):
     assert f.__dict__.get("_cached_fit_hess") is None
     dh = f._get_direct_hessian()
     assert _rel_fro(hess_moved, dh.hessian(profile=True)) < 1e-14
+
+    # Changing varnobs on a chisq fit must invalidate a cached entry
+    opts_chi2 = make_options(
+        chisqFit=True,
+        binByBinStatType="gamma",
+        minimizerMethod="tf-trust-exact",
+        earlyStopping=20,
+    )
+    f_chi2 = rfitter.Fitter(indata, pm, opts_chi2, do_blinding=False)
+    f_chi2.set_nobs(indata.data_obs, variances=indata.data_var)
+    f_chi2.defaultassign()
+    f_chi2.minimize()
+    assert f_chi2.__dict__.get("_cached_fit_hess") is not None
+    f_chi2.set_nobs(indata.data_obs, variances=f_chi2.varnobs.numpy() * 2.0)
+    _, _, hess_v2 = f_chi2.loss_val_grad_hess(profile=True)
+    assert f_chi2.__dict__.get("_cached_fit_hess") is None
+    assert _rel_fro(hess_v2, f_chi2._get_direct_hessian().hessian(profile=True)) < 1e-14
+
+    # Frozen parameter must not leave _final_hess_state on minimizer_result
+    opts_frz = make_options(
+        binByBinStatType="gamma",
+        minimizerMethod="tf-trust-exact",
+        freezeParameters=["sig_norm"],
+        earlyStopping=20,
+    )
+    f_frz = rfitter.Fitter(indata, pm, opts_frz, do_blinding=False)
+    f_frz.set_nobs(indata.data_obs, variances=indata.data_var)
+    f_frz.defaultassign()
+    f_frz.minimize()
+    assert "_final_hess_state" not in f_frz.minimizer_result
+
+
+def test_direct_fisher_kfold_shared_normal_systematics(tmp_path):
+    """Non-split k-fold Poisson Fisher with additive (normal) systematics must
+    scale shared fold shifts by 1/k in _yields_bp as well as _jacobians."""
+    from tests.test_sparse_fit import make_options
+
+    ax = hist.axis.Regular(4, 0.0, 4.0, name="x")
+    ax_f = hist.axis.Integer(0, 2, name="mcfold", flow=False)
+    rng = np.random.default_rng(77)
+    sig_f = rng.uniform(40.0, 80.0, size=(4, 2))
+    bkg_f = rng.uniform(15.0, 30.0, size=(4, 2))
+
+    def _fh(arr):
+        h = hist.Hist(ax, ax_f, storage=hist.storage.Weight())
+        h.values()[...] = arr
+        h.variances()[...] = arr * 0.2
+        return h
+
+    tw = tensorwriter.TensorWriter(sparse=False, systematic_type="normal")
+    tw.add_channel([ax], "ch0")
+    h_data = hist.Hist(ax, storage=hist.storage.Weight())
+    h_data.values()[...] = sig_f.sum(1) + bkg_f.sum(1)
+    h_data.variances()[...] = h_data.values()
+    tw.add_data(h_data, "ch0")
+    tw.add_process(_fh(sig_f), "Sig", "ch0", signal=True, fold_axis="mcfold")
+    tw.add_process(_fh(bkg_f), "Bkg", "ch0", fold_axis="mcfold")
+    # Shared (non-split) additive systematic -> logk_folds is None, add_s = 1/k
+    h_sig_full = hist.Hist(ax, storage=hist.storage.Weight())
+    h_sig_full.values()[...] = sig_f.sum(1)
+    h_sig_full.variances()[...] = sig_f.sum(1) * 0.2
+    h_up = h_sig_full.copy()
+    h_up.values()[...] *= 1.2
+    h_dn = h_sig_full.copy()
+    h_dn.values()[...] *= 0.85
+    tw.add_systematic([h_up, h_dn], "sig_add", "Sig", "ch0", symmetrize=None)
+    path = tmp_path / "kfold_shared_normal.hdf5"
+    tw.write(outfolder=str(path.parent), outfilename=path.name)
+
+    indata = inputdata.FitInputData(str(path), None)
+    pm = pmh.load_models([["Ones"]], indata)
+    opts = make_options(
+        mcStatDebias="kfold",
+        binByBinStatType="gamma",
+        hvpBatch=64,
+    )
+    f = rfitter.Fitter(indata, pm, opts, do_blinding=False)
+    f.set_nobs(indata.data_obs, variances=indata.data_var)
+    f.defaultassign()
+    # Non-zero theta so the additive shift materially changes n_sum and D
+    f.x.assign(f.x.numpy() + 0.4)
+    f._profile_beta()
+
+    dh = f._get_direct_hessian()
+    assert dh is not None
+    assert f.logk_folds is None
+
+    H_ref = f.hessian_from_hvps(batch=64, profile=True)
+    Ft_dir = dh.fisher(debiased=True)
+    Ft_ref = np.asarray(H_ref) + np.asarray(
+        f._scalar_hessian("gn_t_ref", lambda: f._gn_shift(True))
+    )
+    assert _rel_fro(Ft_dir, Ft_ref) < 1e-12
+
+    Hm_ref = f._scalar_hessian("meat_ref", f._compute_nll_meat)
+    Ff_dir = dh.fisher(debiased=False)
+    Ff_ref = np.asarray(Hm_ref) + np.asarray(
+        f._scalar_hessian("gn_f_ref", lambda: f._gn_shift(False))
+    )
+    assert _rel_fro(Ff_dir, Ff_ref) < 1e-12

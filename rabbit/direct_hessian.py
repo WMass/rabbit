@@ -1018,7 +1018,7 @@ class DirectHessianBuilder:
         logsnorm_full = tf.reshape(tf.matmul(mlogk_full, mthetaalpha), [nbins, nproc])
 
         # Reference prediction nref and diagonal Fisher weight D = 1 / (var + var_bb)
-        def _yields_bp(norm_bp, logk_t, bound_base=None):
+        def _yields_bp(norm_bp, logk_t, bound_base=None, add_scale=1.0):
             ml = tf.reshape(logk_t, [nbins * nproc, -1])
             ls_raw = tf.reshape(tf.matmul(ml, mthetaalpha), [nbins, nproc])
             if bound_base is not None:
@@ -1037,7 +1037,7 @@ class DirectHessianBuilder:
                     if fitter.rnorm_init is not None
                     else ls
                 )
-                mu = norm_bp * rnorm_full + scaled
+                mu = norm_bp * rnorm_full + tf.constant(add_scale, dtype) * scaled
             return y, mu, b1
 
         J_r_cached = None
@@ -1130,7 +1130,10 @@ class DirectHessianBuilder:
             for i in range(k):
                 lk_i = fitter.logk_folds[i, :nbins] if split else logk_full
                 y_i, mu_i, b1_i = _yields_bp(
-                    fitter.indata.norm_folds[i, :nbins], lk_i, bound_base=bound_base
+                    fitter.indata.norm_folds[i, :nbins],
+                    lk_i,
+                    bound_base=bound_base,
+                    add_scale=add_s,
                 )
                 n_sum = n_sum + tf.reduce_sum(mu_i, axis=-1)
                 js_i, jm_i = _jacobians(y_i, mu_i, lk_i, b1=b1_i, add_scale=add_s)
