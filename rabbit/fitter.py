@@ -1003,7 +1003,7 @@ class Fitter:
         start point each give the other away.
         """
         try:
-            val = float(self._compute_loss().numpy())
+            val = float(self.loss_val().numpy())
         except Exception as exc:
             raise RuntimeError(
                 "The blinded starting point is outside the range this model can "
@@ -6173,8 +6173,12 @@ class Fitter:
             if self.diagnostics:
                 log_diagnostics(grad, hess)
             if pc.enabled:
-                grad = tf.constant(pc.grad_to_internal(grad.__array__()))
-                hess = tf.constant(pc.hess_to_internal(hess.__array__()))
+                tf_gh = pc.tf_hess_transforms()
+                if tf_gh is not None:
+                    grad, hess = tf_gh(grad, hess)
+                else:
+                    grad = tf.constant(pc.grad_to_internal(grad.__array__()))
+                    hess = tf.constant(pc.hess_to_internal(hess.__array__()))
             return float(val), floating.restrict(grad), floating.restrict_hess(hess)
 
         def native_grad_closure(yval):

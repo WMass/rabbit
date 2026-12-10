@@ -251,11 +251,39 @@ class ShardParamModel:
         self._inner = inner
         self._start = int(start)
         self._stop = int(stop)
+        # If the inner model modifies only a subset of bins (e.g. ABCD models)
+        # and none of its active non-full bins overlap [start, stop), every bin
+        # in this shard has rnorm == 1.0 identically. Short-circuiting skips
+        # redundant full-tensor construction and backward passes on non-ABCD shards.
+        self._is_identity_nonfull = False
+        col_plans = getattr(inner, "_column_plan", None)
+        if col_plans is not None and col_plans.get(False) is not None:
+            overlaps = any(
+                ch_start < self._stop and ch_stop > self._start
+                for ch_start, ch_stop, *_ in col_plans[False]
+            )
+            self._is_identity_nonfull = not overlaps
+        elif (
+            getattr(inner, "_idx", None) is not None
+            and getattr(inner, "_active_nonfull", None) is not None
+        ):
+            overlaps = False
+            for reg, active in inner._active_nonfull.items():
+                if active and any(
+                    self._start <= b < self._stop for b, _ in inner._idx[reg]
+                ):
+                    overlaps = True
+                    break
+            self._is_identity_nonfull = not overlaps
 
     def compute(self, param, full=False):
+        if not full and self._is_identity_nonfull:
+            return tf.ones([1, 1], dtype=param.dtype)
         return self._shard_rows(self._inner.compute(param, full))
 
     def compute_batched(self, params, full=False):
+        if not full and self._is_identity_nonfull:
+            return tf.ones([1, 1, 1], dtype=params.dtype)
         return self._shard_rows(compute_batched(self._inner, params, full))
 
     def _shard_rows(self, rnorm):
@@ -336,6 +364,7 @@ class MultiDeviceFitter(Fitter):
         # shard's logk, so it is dynamic machinery like the rest: stripped
         # on __deepcopy__ and dropped before a rebuild.
         "_profile_beta",
+        "_direct_hessian_builder",
     }
 
     def __init__(self, indata, param_model, options, **kwargs):
@@ -666,17 +695,26 @@ class MultiDeviceFitter(Fitter):
             "The beta-space EDM diagnostic", "--diagnostics with bin-by-bin stat"
         )
 
-    def impacts_parms(self, *args, **kwargs):
-        """Per-nuisance impacts. Refused only when bin-by-bin stat is on.
+    def _get_direct_hessian(self):
+        """Return a cached ShardedDirectHessianBuilder if the model is supported."""
+        from rabbit.direct_hessian import (
+            ShardedDirectHessianBuilder,
+            can_use_direct_hessian,
+        )
 
-        With BBB enabled the base implementation needs a second Hessian at
-        profile=False to split out the stat-only covariance, and the sharded
-        loss_val_grad_hess supports profile=True only. With BBB off that
-        branch is skipped and the sharded path works, so this must not be a
-        blanket refusal -- --doImpacts --nDevices N --noBinByBinStat is a
-        working combination.
+        if not can_use_direct_hessian(self):
+            return None
+        builder = self.__dict__.get("_direct_hessian_builder")
+        if builder is None:
+            builder = ShardedDirectHessianBuilder(self)
+            self._direct_hessian_builder = builder
+        return builder
+
+    def impacts_parms(self, *args, **kwargs):
+        """Per-nuisance impacts. Refused only when bin-by-bin stat is on
+        and the direct analytical sharded Hessian is unavailable.
         """
-        if self.bbstat.enabled:
+        if self.bbstat.enabled and self._get_direct_hessian() is None:
             self._unsharded(
                 "Impacts with bin-by-bin statistical uncertainties",
                 "--doImpacts without --noBinByBinStat",
@@ -1063,15 +1101,23 @@ class MultiDeviceFitter(Fitter):
         def _loss_val_grad_hess_hvp(profile=True):
             """Value, gradient and dense Hessian for the sharded fit.
 
-            The Hessian comes from batched HVP columns rather than the sharded
-            jacobian. The jacobian path vectorises over every parameter inside
-            each shard and needs ~70 GB on its device for a 6538-parameter
-            model, so it cannot run at all here -- and it is what the postfit
-            covariance calls, meaning the failure would land at the *end* of a
-            multi-hour fit. The HVPs are the same ones the minimiser uses every
-            iteration, so they stay distributed and cost one [k, npar] batch of
-            memory.
+            Uses the parallel per-shard analytical Hessian builder when
+            available (O(1) BLAS DGEMMs per shard in parallel instead of
+            O(npar) batched HVPs), falling back to sharded batched HVPs for
+            unsupported models.
             """
+            if profile:
+                cached = getattr(self, "_cached_final_hess", None)
+                if cached is not None:
+                    tag, val, grad, hess = cached
+                    if tag == self._hess_cache_tag():
+                        return val, grad, hess
+                    self._cached_final_hess = None
+            dh = self._get_direct_hessian()
+            if dh is not None:
+                val, grad = self.loss_val_grad()
+                hess = dh.hessian(profile=profile)
+                return val, grad, hess
             if not profile:
                 raise NotImplementedError(
                     "profile=False Hessians are not supported in multi-device "

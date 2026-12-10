@@ -16,6 +16,8 @@ Any configuration outside the supported subset automatically falls back to the
 standard autodiff / batched-HVP implementation in :class:`rabbit.fitter.Fitter`.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import tensorflow as tf
 
@@ -25,9 +27,37 @@ from rabbit.param_models.smooth_abcd_model import SmoothABCD
 from rabbit.param_models.smooth_extended_abcd_model import SmoothExtendedABCD
 
 
+def _unwrap_param_model(pm):
+    return getattr(pm, "_inner", pm)
+
+
 def _is_fast_abcd_model(pm):
     """Whether ``pm`` is one of the single-process block-decoupled ABCD models."""
+    pm = _unwrap_param_model(pm)
     return isinstance(pm, (SmoothExtendedABCD, SmoothABCD, ExtendedABCD, ABCD))
+
+
+def _regularizer_supports_direct_hessian(reg):
+    """Whether ``reg`` is parameter-only and exposes an analytical Hessian."""
+    return (not getattr(reg, "needs_observables", True)) and hasattr(
+        reg, "compute_nll_penalty_hessian"
+    )
+
+
+def _add_regularizer_hessians(fitter, H, n_out):
+    """Add parameter-only regularizer Hessians scaled by ``exp(2 * tau)``."""
+    if len(fitter.regularizers) == 0:
+        return H
+    if not getattr(fitter, "_regularizers_armed", False):
+        raise RuntimeError(
+            "Regularizers not armed; call arm_regularizers() "
+            "after attaching them (defaultassign does this)."
+        )
+    reg_scale = tf.exp(2 * tf.identity(fitter.tau))
+    x_eff = tf.identity(fitter.get_x())
+    for reg in fitter.regularizers:
+        H = H + reg_scale * reg.compute_nll_penalty_hessian(x_eff, n_out=n_out)
+    return H
 
 
 def can_use_direct_hessian(fitter):
@@ -39,7 +69,10 @@ def can_use_direct_hessian(fitter):
     if fitter.covarianceFit:
         return False
     if len(fitter.regularizers) > 0:
-        return False
+        if not all(
+            _regularizer_supports_direct_hessian(r) for r in fitter.regularizers
+        ):
+            return False
     if len(fitter.external_terms) > 0 or len(fitter.mcstat_terms) > 0:
         return False
     if getattr(fitter.indata, "measured_response", None):
@@ -54,11 +87,12 @@ def can_use_direct_hessian(fitter):
             return False
     # For small non-ABCD ParamModels we fall back if nparams > 0 and not fast ABCD
     # (unless nparams == 0, e.g. Ones, which is pure systematics).
-    nmodel = fitter.param_model.nparams
-    if nmodel > 0 and not _is_fast_abcd_model(fitter.param_model):
+    pm = _unwrap_param_model(fitter.param_model)
+    nmodel = pm.nparams
+    if nmodel > 0 and not _is_fast_abcd_model(pm):
         return False
     # Fast ABCD path assumes every region is active in non-full mode
-    if nmodel > 0 and not all(fitter.param_model._active_nonfull.values()):
+    if nmodel > 0 and not all(pm._active_nonfull.values()):
         return False
     return True
 
@@ -157,7 +191,9 @@ def _bin_loss_derivs(
     """
     nbins = fitter.indata.nbins
     has_zv = fitter.bbstat.enabled and (fitter.bbstat.proc_zero_var_mask is not None)
-    add_comp = (comp_weight is not None) and (fitter.mcstat_bb_vref is not None)
+    add_comp = (comp_weight is not None) and (
+        getattr(fitter, "mcstat_bb_vref", None) is not None
+    )
     if isinstance(comp_weight, (int, float)) and comp_weight == 0.0:
         add_comp = False
     if has_zv:
@@ -233,8 +269,9 @@ def _bin_loss_derivs(
 class DirectHessianBuilder:
     """Caches tiny index/mask tensors and compiled TF functions for direct Hessians."""
 
-    def __init__(self, fitter):
+    def __init__(self, fitter, bin_offset=0):
         self.fitter = fitter
+        self.bin_offset = int(bin_offset)
         nbins = fitter.indata.nbins
         dtype = fitter.indata.dtype
         self.has_zv = fitter.bbstat.enabled and (
@@ -255,15 +292,22 @@ class DirectHessianBuilder:
         else:
             self.unit_vc = None
 
-        self.abcd_info = self._init_abcd_info(fitter.param_model)
+        self.abcd_info = self._init_abcd_info(
+            fitter.param_model, bin_offset=self.bin_offset, nbins=nbins
+        )
         # Per-process sparsity metadata (computed once on device, ~50 ms):
-        # detect processes with almost no active systematic columns (e.g. Fake
-        # has 3 of 5981) or zero fold differences so we skip full-width DGEMMs.
+        # detect processes with few active systematic columns (e.g. Fake),
+        # zero trailing/leading columns, sparse nonzero norm rows (e.g. Wmunu
+        # in Z-only shards), or zero fold differences so we skip redundant DGEMMs.
         logk_real = fitter.logk[:nbins]
+        norm_real = fitter.indata.norm[:nbins]
         nproc = fitter.indata.nproc
         nsyst = fitter.indata.nsyst
         sym = fitter.indata.symmetric_tensor
+        log_normal = fitter.indata.systematic_type == "log_normal"
         self.proc_active_cols = []
+        self.proc_col_span = []
+        self.proc_active_rows = []
         self.proc_has_fold_diff = []
         self.proc_has_split_var = []
         self.proc_has_zv = []
@@ -273,14 +317,31 @@ class DirectHessianBuilder:
             sub = logk_real[:, p, :] if sym else logk_real[:, p, :, :]
             nz_mask = tf.reduce_any(tf.not_equal(sub, 0.0), axis=0 if sym else (0, 1))
             cols = np.where(nz_mask.numpy())[0]
-            # Use compact active-column DGEMM whenever a process touches <= 25% of systs
-            # (or 0 cols -> skip completely!).
             if len(cols) == 0:
                 self.proc_active_cols.append(np.empty(0, dtype=np.int32))
+                self.proc_col_span.append(None)
             elif len(cols) <= max(64, nsyst // 4):
                 self.proc_active_cols.append(cols.astype(np.int32))
+                self.proc_col_span.append(None)
             else:
-                self.proc_active_cols.append(None)  # full-width fast path
+                self.proc_active_cols.append(None)
+                c_lo, c_hi = int(cols[0]), int(cols[-1]) + 1
+                if (c_hi - c_lo) <= int(0.85 * nsyst):
+                    self.proc_col_span.append((c_lo, c_hi))
+                else:
+                    self.proc_col_span.append(None)
+            if log_normal:
+                nz_rows = np.where(tf.not_equal(norm_real[:, p], 0.0).numpy())[0]
+                if len(nz_rows) == 0:
+                    self.proc_active_rows.append(tf.constant([], dtype=tf.int32))
+                elif len(nz_rows) <= nbins // 2:
+                    self.proc_active_rows.append(
+                        tf.constant(nz_rows.astype(np.int32), dtype=tf.int32)
+                    )
+                else:
+                    self.proc_active_rows.append(None)
+            else:
+                self.proc_active_rows.append(None)
             has_fd = False
             if getattr(fitter, "logk_folds", None) is not None:
                 lkf_p = (
@@ -295,7 +356,6 @@ class DirectHessianBuilder:
             has_sv = False
             if sw2f is not None and int(sw2f.shape[0]) >= 2:
                 v_p = sw2f[:, :nbins, p]
-                # Nonzero conditional fold covariance requires >=2 folds with v > 0
                 pos_cnt = tf.reduce_sum(tf.cast(v_p > 0.0, tf.int32), axis=0)
                 has_sv = bool(tf.reduce_any(pos_cnt >= 2).numpy())
             self.proc_has_split_var.append(has_sv)
@@ -314,13 +374,18 @@ class DirectHessianBuilder:
             if self.abcd_info is not None
             else None
         )
-        self._param_compute_fn = tf.function(
-            lambda ap: self.fitter.param_model.compute(ap, full=False),
-            jit_compile=False,
+        self._param_compute_fn = (
+            tf.function(
+                lambda ap: self.fitter.param_model.compute(ap, full=False),
+                jit_compile=False,
+            )
+            if (self.abcd_info is not None or fitter.param_model.nparams == 0)
+            else None
         )
 
     @staticmethod
-    def _init_abcd_info(pm):
+    def _init_abcd_info(pm, bin_offset=0, nbins=None):
+        pm = _unwrap_param_model(pm)
         if not _is_fast_abcd_model(pm):
             return None
         is_ext = isinstance(pm, (SmoothExtendedABCD, ExtendedABCD))
@@ -339,9 +404,21 @@ class DirectHessianBuilder:
         bin_idx_r = np.array(
             [[b for b, _ in pm._idx[r]] for r in reg_order], dtype=np.int32
         ).reshape(n_tot_reg, n_outer, n_smooth)
-        bin_idx_m = tf.constant(
-            np.transpose(bin_idx_r, [1, 0, 2]).reshape(n_outer, n_tot_reg * n_smooth)
+        bin_idx_np = np.transpose(bin_idx_r, [1, 0, 2]).reshape(
+            n_outer, n_tot_reg * n_smooth
         )
+        in_shard_mask = None
+        if nbins is not None and (bin_offset != 0 or nbins != pm.indata.nbins):
+            local = bin_idx_np - int(bin_offset)
+            in_shard = (local >= 0) & (local < int(nbins))
+            if not np.any(in_shard):
+                return None
+            if np.all(in_shard):
+                bin_idx_np = local.astype(np.int32)
+            else:
+                bin_idx_np = np.clip(local, 0, int(nbins) - 1).astype(np.int32)
+                in_shard_mask = tf.constant(in_shard, dtype=pm.indata.dtype)
+        bin_idx_m = tf.constant(bin_idx_np, dtype=tf.int32)
         return {
             "is_ext": is_ext,
             "is_smooth": is_smooth,
@@ -352,6 +429,7 @@ class DirectHessianBuilder:
             "nc": nc,
             "p_idx": getattr(pm, "_proc_idx", int(pm._idx["A"][0][1])),
             "bin_idx_m": bin_idx_m,
+            "in_shard_mask": in_shard_mask,
         }
 
     def _bin_derivs(
@@ -362,6 +440,8 @@ class DirectHessianBuilder:
         add_ubeta=True,
         comp_weight=0.0,
         comp_meat=False,
+        return_parts=False,
+        use_row_filter=False,
     ):
         has_fb = fixed_beta is not None
         has_cw = comp_weight != 0.0
@@ -567,6 +647,8 @@ class DirectHessianBuilder:
         stat_only_nstat=None,
         comp_weight=0.0,
         comp_meat=False,
+        return_parts=False,
+        use_row_filter=False,
     ):
         """Exact Hessian contribution of a single (norm_bp, logk_term) likelihood term.
 
@@ -687,16 +769,21 @@ class DirectHessianBuilder:
 
             for p in range(nproc):
                 acols = self.proc_active_cols[p]
+                arows = (
+                    self.proc_active_rows[p]
+                    if (use_row_filter and log_normal and fold_bound_base is None)
+                    else None
+                )
                 if (
                     acols is not None
                     and len(acols) == 0
                     and not self.proc_has_fold_diff[p]
                 ):
                     continue
+                if arows is not None and int(arows.shape[0]) == 0:
+                    continue
 
                 if not use_fast_einsum or log_normal:
-                    # Compact path for sparse-column procs (e.g. Fake with 3 cols):
-                    # avoids full [5981, 17280] @ [17280, 5981] zero DGEMM!
                     if (
                         acols is not None
                         and not self.proc_has_fold_diff[p]
@@ -713,7 +800,6 @@ class DirectHessianBuilder:
                             lp_sub, d1_sub
                         )  # [nbins, k_p]
                         if not use_fast_einsum:
-                            # Scatter small k_p columns into J_v / J_c via small transpose matmul
                             eye_sub = tf.one_hot(
                                 cols_tf, nsyst_need, dtype=dtype
                             )  # [k_p, nsyst]
@@ -723,10 +809,14 @@ class DirectHessianBuilder:
                                     sc_bp[:, p : p + 1] * E_sub, eye_sub
                                 )
                         if log_normal:
-                            h_sub = tf.matmul(
-                                E_sub, E_sub * a_bp[:, p : p + 1], transpose_a=True
-                            )  # [k_p, k_p]
-                            # Project tiny [k_p, k_p] into [nsyst, nsyst]
+                            if arows is not None:
+                                E_r = tf.gather(E_sub, arows, axis=0)
+                                a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
+                                h_sub = tf.matmul(E_r, E_r * a_r, transpose_a=True)
+                            else:
+                                h_sub = tf.matmul(
+                                    E_sub, E_sub * a_bp[:, p : p + 1], transpose_a=True
+                                )
                             idx_grid = tf.stack(
                                 tf.meshgrid(cols_tf, cols_tf, indexing="ij"), axis=-1
                             )
@@ -735,6 +825,33 @@ class DirectHessianBuilder:
                                 tf.reshape(idx_grid, [-1, 2]),
                                 tf.reshape(h_sub, [-1]),
                             )
+                    elif (
+                        use_fast_einsum
+                        and log_normal
+                        and (arows is not None or self.proc_col_span[p] is not None)
+                    ):
+                        cspan = self.proc_col_span[p]
+                        if cspan is not None:
+                            c_lo, c_hi = cspan
+                            lk_p = logk_term[:, p, c_lo:c_hi]
+                        else:
+                            c_lo, c_hi = 0, nsyst_need
+                            lk_p = logk_term[:, p, :nsyst_need]
+                        if arows is not None:
+                            E_r = tf.gather(lk_p, arows, axis=0)
+                            a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
+                        else:
+                            E_r = lk_p
+                            a_r = a_bp[:, p : p + 1]
+                        h_s = tf.matmul(E_r, E_r * a_r, transpose_a=True)
+                        del E_r, a_r
+                        if cspan is not None:
+                            h_s = tf.pad(
+                                h_s,
+                                [[c_lo, nsyst_need - c_hi], [c_lo, nsyst_need - c_hi]],
+                            )
+                        H_ss = H_ss + h_s
+                        del h_s
                     else:
                         E_p, D_p = _proc_slopes(p)
                         if not use_fast_einsum:
@@ -742,10 +859,18 @@ class DirectHessianBuilder:
                             if has_zv and self.proc_has_zv[p]:
                                 J_c = J_c + sc_bp[:, p : p + 1] * E_p
                         if log_normal:
-                            H_ss = H_ss + tf.matmul(
-                                E_p, E_p * a_bp[:, p : p + 1], transpose_a=True
-                            )
-                            del E_p
+                            if arows is not None and D_p is None:
+                                E_r = tf.gather(E_p, arows, axis=0)
+                                a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
+                                H_ss = H_ss + tf.matmul(
+                                    E_r, E_r * a_r, transpose_a=True
+                                )
+                                del E_r, a_r, E_p
+                            else:
+                                H_ss = H_ss + tf.matmul(
+                                    E_p, E_p * a_bp[:, p : p + 1], transpose_a=True
+                                )
+                                del E_p
                             if D_p is not None and fitter.mcstat_fold_bound > 0.0:
                                 H_ss = H_ss + tf.matmul(
                                     D_p,
@@ -789,13 +914,17 @@ class DirectHessianBuilder:
             H_ss = tf.zeros([0, 0], dtype=dtype)
 
         # 2. ParamModel blocks H_aa and H_as (ABCD family)
-        if nmodel > 0:
+        if nmodel > 0 and self.abcd_info is not None:
             info = self.abcd_info
             p_idx = info["p_idx"]
             bin_idx_m = info["bin_idx_m"]
+            in_shard_mask = info.get("in_shard_mask")
 
             y_m = tf.gather(y_bp[:, p_idx], bin_idx_m)
             g_m = tf.gather(g_bp[:, p_idx], bin_idx_m)
+            if in_shard_mask is not None:
+                y_m = y_m * in_shard_mask
+                g_m = g_m * in_shard_mask
             J_r, H_2nd_m = self._abcd_slice_derivs(all_params, g_m * y_m)
             J_mu_m = y_m[:, :, None] * J_r
 
@@ -835,13 +964,55 @@ class DirectHessianBuilder:
                 H_as_m = None
 
             H_aa, H_as = self._assemble_abcd_blocks(H_aa_m, H_as_m)
+            if return_parts:
+                return H_aa, H_as, H_ss
             if nsyst_need == 0:
                 return H_aa
             top = tf.concat([H_aa, H_as], axis=1)
             bot = tf.concat([tf.transpose(H_as), H_ss], axis=1)
             return tf.concat([top, bot], axis=0)
 
+        if return_parts:
+            return None, None, H_ss
         return H_ss
+
+    def shard_hessian_parts(self, profile=True, stat_only_nstat=None):
+        """Compute local (H_aa, H_as, H_ss) for a single bin shard (no prior/reg)."""
+        fitter = self.fitter
+        nbins = fitter.indata.nbins
+        nproc = fitter.indata.nproc
+        dtype = fitter.indata.dtype
+
+        poi = fitter.get_poi()
+        model_nui = fitter.get_model_nui()
+        theta = fitter.get_theta()
+        all_params = tf.concat([poi, model_nui], axis=0)
+        if self._param_compute_fn is None:
+            rnorm_full = tf.ones([nbins, nproc], dtype=dtype)
+        else:
+            rnorm = self._param_compute_fn(all_params)
+            if rnorm.shape[0] == 1 or rnorm.shape[1] == 1:
+                rnorm_full = tf.broadcast_to(rnorm, [nbins, nproc])
+            else:
+                rnorm_full = rnorm
+
+        mthetaalpha, d1_asym, d2_asym = self._mthetaalpha_fn(theta)
+        logk_full = fitter.logk[:nbins]
+        norm_full = fitter.indata.norm[:nbins]
+        return self._single_term_hessian(
+            all_params,
+            rnorm_full,
+            theta,
+            mthetaalpha,
+            d1_asym,
+            d2_asym,
+            norm_full,
+            logk_full,
+            profile=bool(profile),
+            stat_only_nstat=stat_only_nstat,
+            return_parts=True,
+            use_row_filter=True,
+        )
 
     def _compute_hessian_impl(self, profile, stat_only_nstat=None, meat=False):
         """Full objective Hessian (ordinary, k-fold jackknife, or full-sample meat)."""
@@ -879,6 +1050,7 @@ class DirectHessianBuilder:
                 stat_only_nstat=stat_only_nstat,
                 comp_weight=comp_w,
                 comp_meat=meat,
+                use_row_filter=True,
             )
         else:
             w_full, w_A, w_B = fitter.jackknife_weights
@@ -965,10 +1137,11 @@ class DirectHessianBuilder:
                     "Direct k-fold Hessian with split logk and k > 2"
                 )
 
-        # Add prior curvature cw (and zero frozen rows/cols)
+        # Add prior curvature cw and parameter-only regularizer Hessians
         n_out = int(H.shape[0])
         cw = fitter.cw[:n_out]
         H = tf.linalg.set_diag(H, tf.linalg.diag_part(H) + cw)
+        H = _add_regularizer_hessians(fitter, H, n_out)
 
         if len(fitter.frozen_params) > 0:
             fmask = tf.cast(~fitter.frozen_params_mask[:n_out], dtype)
@@ -1227,6 +1400,7 @@ class DirectHessianBuilder:
             F = F - _jt_d_j(Jv_s, Jv_m, D_mv)
 
         F = tf.linalg.set_diag(F, tf.linalg.diag_part(F) + fitter.cw)
+        F = _add_regularizer_hessians(fitter, F, int(F.shape[0]))
         if len(fitter.frozen_params) > 0:
             fmask = tf.cast(~fitter.frozen_params_mask, dtype)
             F = F * fmask[:, None] * fmask[None, :]
@@ -1556,3 +1730,125 @@ class DirectHessianBuilder:
 
     def fisher(self, debiased=True):
         return self._compute_fisher_impl(debiased=bool(debiased))
+
+
+class ShardedDirectHessianBuilder:
+    """Multi-device parallel orchestrator over per-shard DirectHessianBuilders.
+
+    Because the binned NLL is additive across bin shards, the exact Hessian is
+
+        H = sum_s H_shard_s + diag(cw) + exp(2 * tau) * sum_r H_reg_r.
+
+    Each shard builds its own ``DirectHessianBuilder`` resident on its device
+    and runs concurrently via a thread pool (TensorFlow releases the GIL during
+    CUDA kernel dispatch), returning only the blocks it touches (shards with no
+    ABCD bins skip ``H_aa`` and ``H_as`` entirely and return only ``H_ss``).
+    The reduced dense Hessian lives on ``shards[0].device``, directly feeding
+    ``tf-trust-exact`` or postfit covariance inversion.
+    """
+
+    def __init__(self, fitter):
+        self.fitter = fitter
+        self.shard_builders = []
+        for shard in fitter.shards:
+            with tf.device(shard.device):
+                self.shard_builders.append(
+                    DirectHessianBuilder(shard, bin_offset=shard.indata.start)
+                )
+
+    def can_handle_current_state(self):
+        return can_use_direct_hessian(self.fitter)
+
+    def _read_aux(self):
+        from rabbit.sharding import _BLINDING_OFFSET_ATTRS
+
+        fitter = self.fitter
+        aux = [tf.identity(fitter.frozen_params_mask)]
+        if fitter.do_blinding:
+            aux.extend(
+                tf.identity(getattr(fitter.blinding, name))
+                for name in _BLINDING_OFFSET_ATTRS
+            )
+        return tuple(aux)
+
+    def _compute_hessian(self, profile=True, stat_only_nstat=None):
+        from rabbit.sharding import _BLINDING_OFFSET_ATTRS
+
+        fitter = self.fitter
+        dtype = fitter.indata.dtype
+        nmodel = fitter.param_model.nparams
+        npar = int(fitter.x.shape[0])
+        n_out = npar if stat_only_nstat is None else int(stat_only_nstat)
+        nsyst_need = max(0, n_out - nmodel)
+
+        x0 = tf.identity(fitter.x)
+        aux = self._read_aux()
+
+        def _run_shard(shard, builder):
+            with tf.device(shard.device):
+                shard.x = tf.identity(x0)
+                shard.frozen_params_mask = tf.identity(aux[0])
+                if shard.do_blinding:
+                    for k, name in enumerate(_BLINDING_OFFSET_ATTRS, start=1):
+                        setattr(shard.blinding, name, tf.identity(aux[k]))
+                return builder.shard_hessian_parts(
+                    profile=profile, stat_only_nstat=stat_only_nstat
+                )
+
+        n_shards = len(fitter.shards)
+        if n_shards > 1:
+            with ThreadPoolExecutor(max_workers=n_shards) as pool:
+                futures = [
+                    pool.submit(_run_shard, shard, builder)
+                    for shard, builder in zip(fitter.shards, self.shard_builders)
+                ]
+                results = [f.result() for f in futures]
+        else:
+            results = [_run_shard(fitter.shards[0], self.shard_builders[0])]
+
+        target_dev = fitter.shards[0].device
+        with tf.device(target_dev):
+            aa_parts = [tf.identity(r[0]) for r in results if r[0] is not None]
+            as_parts = [tf.identity(r[1]) for r in results if r[1] is not None]
+            ss_parts = [tf.identity(r[2]) for r in results if r[2] is not None]
+
+            if nsyst_need > 0:
+                H_ss = ss_parts[0] if len(ss_parts) == 1 else tf.add_n(ss_parts)
+            else:
+                H_ss = tf.zeros([0, 0], dtype=dtype)
+
+            if nmodel > 0:
+                if aa_parts:
+                    H_aa = aa_parts[0] if len(aa_parts) == 1 else tf.add_n(aa_parts)
+                else:
+                    H_aa = tf.zeros([nmodel, nmodel], dtype=dtype)
+                if nsyst_need == 0:
+                    H = H_aa
+                else:
+                    if as_parts:
+                        H_as = as_parts[0] if len(as_parts) == 1 else tf.add_n(as_parts)
+                    else:
+                        H_as = tf.zeros([nmodel, nsyst_need], dtype=dtype)
+                    top = tf.concat([H_aa, H_as], axis=1)
+                    bot = tf.concat([tf.transpose(H_as), H_ss], axis=1)
+                    H = tf.concat([top, bot], axis=0)
+            else:
+                H = H_ss
+
+            if int(H.shape[0]) > n_out:
+                H = H[:n_out, :n_out]
+
+            cw = tf.identity(fitter.cw[:n_out])
+            H = tf.linalg.set_diag(H, tf.linalg.diag_part(H) + cw)
+            H = _add_regularizer_hessians(fitter, H, n_out)
+
+            if len(fitter.frozen_params) > 0:
+                fmask = tf.cast(~tf.identity(fitter.frozen_params_mask[:n_out]), dtype)
+                H = H * fmask[:, None] * fmask[None, :]
+            return H
+
+    def hessian(self, profile=True):
+        return self._compute_hessian(profile=bool(profile))
+
+    def hessian_stat_block(self, nstat, profile=False):
+        return self._compute_hessian(profile=bool(profile), stat_only_nstat=int(nstat))
