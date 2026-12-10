@@ -492,3 +492,24 @@ def test_grouped_survives_xla_with_empty_concat_block():
     assert g_e.shape == (0,) and hvp_e.shape == (0,)
     h_ana = reg.compute_nll_penalty_hessian(th).numpy()
     assert np.allclose(hvp_t.numpy(), h_ana @ v.numpy(), rtol=1e-11, atol=1e-11)
+
+
+def test_load_regularizer_preserves_legacy_two_arg_subclasses(monkeypatch):
+    """Forwarding indata from the CLI must not break custom regularizers with
+    the legacy (mapping, dtype) constructor signature."""
+    from rabbit.regularization import helpers as rh
+    from rabbit.regularization.regularizer import Regularizer
+
+    class _LegacyCustomReg(Regularizer):
+        def __init__(self, mapping, dtype):
+            self.mapping = mapping
+            self.dtype = dtype
+
+    monkeypatch.setattr(
+        rh.common,
+        "load_class_from_module",
+        lambda *args, **kwargs: _LegacyCustomReg,
+    )
+    reg = rh.load_regularizer("LegacyCustomReg", None, dtype=tf.float64, indata="dummy")
+    assert isinstance(reg, _LegacyCustomReg)
+    assert reg.dtype == tf.float64

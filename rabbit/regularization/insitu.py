@@ -56,9 +56,11 @@ class InSituEfficiencyBound(Regularizer):
     with both margins scaling per cell -- the upper one with the headroom to 1,
     the lower one with eMC itself.
 
-    The penalty is exactly zero at theta = 0 for any f_min < 1 and p_min < 1,
+    The penalty is exactly zero at SF = 1 for any f_min < 1 and p_min < 1 (in
+    particular at theta = 0 when the re-linearisation ``offset`` is zero),
     since f_fail = f_pass = 1 there, so it never pulls a scale factor away
-    from 1.
+    from 1. When a nonzero ``offset`` is loaded on later iterations, the bound
+    acts on the total scale factor ``SF = 1 + offset + coeff_scale * P(theta)``.
 
     A squared hinge rather than a log barrier, deliberately. A barrier's
     curvature diverges at the boundary, which would wreck the conditioning that
