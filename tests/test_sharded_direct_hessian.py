@@ -328,3 +328,34 @@ def test_preconditioner_tf_hess_transforms_match_numpy():
         g_tf, H_tf = tf_gh(tf.constant(g), tf.constant(H))
         np.testing.assert_allclose(g_tf.numpy(), g_ref, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(H_tf.numpy(), H_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_sharded_tf_trust_exact_reuses_cached_fit_hess():
+    """Postfit loss_val_grad_hess consumes and clears _cached_fit_hess after tf-trust-exact."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = _make_multichannel_abcd_tensor(tmpdir, symmetric=True)
+        indata = inputdata.FitInputData(fname, host_memory=True)
+        pm = load_model("SmoothExtendedABCDIsoMT", indata, "order:1", "Fake", "ch_w")
+        opts = make_options(nDevices=2, minimizerMethod="tf-trust-exact")
+        fn = fitter.make_fitter(indata, pm, opts, do_blinding=False)
+        fn.set_nobs(indata.data_obs)
+        fn.minimize()
+
+        assert fn.__dict__.get("_cached_fit_hess") is not None
+        dh = fn._get_direct_hessian()
+        orig_hess = dh.hessian
+
+        def _forbid_recompute(*args, **kwargs):
+            raise AssertionError("cached final Hessian should be reused")
+
+        dh.hessian = _forbid_recompute
+        try:
+            v_c, g_c, H_c = fn.loss_val_grad_hess(profile=True)
+        finally:
+            dh.hessian = orig_hess
+
+        assert fn.__dict__.get("_cached_fit_hess") is None
+        v_r, g_r, H_r = fn.loss_val_grad_hess(profile=True)
+        np.testing.assert_allclose(float(v_c), float(v_r), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(g_c.numpy(), g_r.numpy(), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(H_c.numpy(), H_r.numpy(), rtol=1e-12, atol=1e-12)
