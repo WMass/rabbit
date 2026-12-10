@@ -299,3 +299,196 @@ def test_smoothing_agrees_with_the_hinge_far_outside():
     deep = 0.5  # far outside: shortfall >> smooth
     a, b = penalty(sharp, [deep]), penalty(smooth, [deep])
     assert abs(b - a) / a < 0.05, (a, b)
+
+
+def _make_multiblock_indata(seed=17):
+    """Multi-block bundle that triggers the compact grouped evaluation path,
+    including unequal group sizes, duplicate padded indices, coeff_scale, and offset."""
+    rng = np.random.default_rng(seed)
+    n_groups = 6
+    max_k = 4
+    labels = []
+    effmc_list = []
+    basis_list = []
+    cidx_list = []
+    offset_list = []
+    col_cursor = 0
+    for g in range(n_groups):
+        k_g = 2 if g % 2 == 0 else max_k
+        g_cols = list(range(col_cursor, col_cursor + k_g))
+        labels.extend([f"eff_g{g}_c{j}" for j in range(k_g)])
+        col_cursor += k_g
+        n_c = 5 + (g % 3)
+        for _ in range(n_c):
+            effmc_list.append(float(rng.uniform(0.65, 0.96)))
+            offset_list.append(float(rng.uniform(-0.03, 0.03)))
+            if k_g == max_k:
+                cidx_list.append(g_cols)
+                basis_list.append(rng.uniform(-0.8, 0.8, size=max_k).tolist())
+            else:
+                # Duplicate index with non-zero weight to exercise duplicate-index merging
+                cidx_list.append([g_cols[0], g_cols[1], g_cols[0], g_cols[1]])
+                vals = rng.uniform(-0.8, 0.8, size=2)
+                basis_list.append([vals[0] * 0.6, vals[1], vals[0] * 0.4, 0.0])
+    return SimpleNamespace(
+        auxiliary={
+            AUX_NAME: {
+                "effmc": np.asarray(effmc_list, dtype=np.float64),
+                "basis": np.asarray(basis_list, dtype=np.float64),
+                "coeff_index": np.asarray(cidx_list, dtype=np.int64),
+                "labels": labels,
+                "coeff_scale": np.asarray([0.25], dtype=np.float64),
+                "offset": np.asarray(offset_list, dtype=np.float64),
+            }
+        }
+    )
+
+
+def test_grouped_and_contiguous_paths_match_dense_and_noncontiguous():
+    """Compact grouped representation and contiguous parameter slicing must
+    match the dense design matrix and non-contiguous gather to machine precision
+    for value, gradient, HVP, and analytical Hessian."""
+    indata = _make_multiblock_indata(seed=11)
+    labels = indata.auxiliary[AUX_NAME]["labels"]
+    rng = np.random.default_rng(123)
+
+    # Contiguous layout: 2 prefix params + all eff labels + 3 suffix params
+    parms_contig = ["p0", "p1"] + list(labels) + ["s0", "s1", "s2"]
+    x_contig = rng.normal(0.0, 2.5, size=len(parms_contig))
+
+    # Non-contiguous permuted layout with the exact same values per parameter
+    perm = rng.permutation(len(parms_contig))
+    parms_perm = [parms_contig[i] for i in perm]
+    x_perm = x_contig[perm]
+
+    for smooth, kind, pass_floor in [
+        (0.0, "rational", 0.5),
+        (0.8, "rational", 0.5),
+        (0.4, "softplus", 0.5),
+        (0.0, "rational", 0.0),
+    ]:
+        reg_grp = InSituEfficiencyBound(
+            None,
+            tf.float64,
+            indata=indata,
+            smooth=smooth,
+            smoothKind=kind,
+            passFloor=pass_floor,
+        )
+        reg_grp.set_expectations(None, None, parms=parms_contig)
+        assert reg_grp._grouped is not None
+        assert reg_grp._slice_start == 2
+        assert reg_grp._slice_stop == 2 + len(labels)
+
+        reg_perm = InSituEfficiencyBound(
+            None,
+            tf.float64,
+            indata=indata,
+            smooth=smooth,
+            smoothKind=kind,
+            passFloor=pass_floor,
+        )
+        reg_perm.set_expectations(None, None, parms=parms_perm)
+        assert reg_perm._grouped is not None
+        assert reg_perm._slice_start is None
+
+        # Compare value, gradient, autodiff Hessian, and analytical Hessian
+        p_c = penalty(reg_grp, x_contig)
+        p_p = penalty(reg_perm, x_perm)
+        assert p_c > 0.0
+        assert np.isclose(p_c, p_p, rtol=1e-12, atol=1e-12)
+
+        g_c, h_c_ad = grad_hess(reg_grp, x_contig)
+        g_p, h_p_ad = grad_hess(reg_perm, x_perm)
+        assert np.allclose(g_c[perm], g_p, rtol=1e-12, atol=1e-12)
+        assert np.allclose(h_c_ad[np.ix_(perm, perm)], h_p_ad, rtol=1e-11, atol=1e-11)
+
+        h_c_ana = reg_grp.compute_nll_penalty_hessian(
+            tf.constant(x_contig, dtype=tf.float64)
+        ).numpy()
+        h_p_ana = reg_perm.compute_nll_penalty_hessian(
+            tf.constant(x_perm, dtype=tf.float64)
+        ).numpy()
+        assert np.allclose(h_c_ana, h_c_ad, rtol=1e-11, atol=1e-11)
+        assert np.allclose(h_p_ana, h_p_ad, rtol=1e-11, atol=1e-11)
+
+        # Partial n_out truncation (cutting inside and before the efficiency block)
+        for n_out in (1, 2 + len(labels) // 2, len(parms_contig) - 1):
+            h_sub_c = reg_grp.compute_nll_penalty_hessian(
+                tf.constant(x_contig, dtype=tf.float64), n_out=n_out
+            ).numpy()
+            h_sub_p = reg_perm.compute_nll_penalty_hessian(
+                tf.constant(x_perm, dtype=tf.float64), n_out=n_out
+            ).numpy()
+            assert np.allclose(h_sub_c, h_c_ad[:n_out, :n_out], rtol=1e-11, atol=1e-11)
+            assert np.allclose(h_sub_p, h_p_ad[:n_out, :n_out], rtol=1e-11, atol=1e-11)
+
+
+def test_analytical_hessian_dense_and_zero_active_cells():
+    """Analytical Hessian matches autodiff on the dense fallback path and when
+    zero cells violate either bound."""
+    for smooth, kind in [(0.0, "rational"), (1.0, "rational"), (0.5, "softplus")]:
+        reg = make_bound(
+            effmc=(0.9, 0.5),
+            failFloor=0.05,
+            failWidth=0.02,
+            passFloor=0.5,
+            passWidth=0.1,
+            smooth=smooth,
+            smoothKind=kind,
+        )
+        assert reg._grouped is None and reg.design is not None
+        for theta in ([0.0, 0.0], [0.2, -0.6], [0.15, 0.0]):
+            _, h_ad = grad_hess(reg, theta)
+            h_ana = reg.compute_nll_penalty_hessian(
+                tf.constant(theta, dtype=tf.float64)
+            ).numpy()
+            assert np.allclose(h_ana, h_ad, rtol=1e-11, atol=1e-11)
+            h_sub = reg.compute_nll_penalty_hessian(
+                tf.constant(theta, dtype=tf.float64), n_out=1
+            ).numpy()
+            assert np.allclose(h_sub, h_ad[:1, :1], rtol=1e-11, atol=1e-11)
+
+    # Zero active cells in the grouped path too
+    indata = _make_multiblock_indata(seed=19)
+    labels = indata.auxiliary[AUX_NAME]["labels"]
+    reg_grp = InSituEfficiencyBound(None, tf.float64, indata=indata, smooth=0.0)
+    reg_grp.set_expectations(None, None, parms=labels)
+    assert reg_grp._grouped is not None
+    h_zero = reg_grp.compute_nll_penalty_hessian(
+        tf.zeros(len(labels), dtype=tf.float64)
+    ).numpy()
+    assert np.all(h_zero == 0.0)
+
+
+def test_grouped_survives_xla_with_empty_concat_block():
+    """Grouped gather-only adjoint must XLA-compile with an empty parameter block."""
+    indata = _make_multiblock_indata(seed=23)
+    labels = indata.auxiliary[AUX_NAME]["labels"]
+    reg = InSituEfficiencyBound(None, tf.float64, indata=indata, smooth=0.5)
+    reg.set_expectations(None, None, parms=labels)
+    assert reg._grouped is not None
+
+    @tf.function(jit_compile=True)
+    def val_grad_hvp(empty_block, theta, v):
+        with tf.GradientTape() as t2:
+            t2.watch([empty_block, theta])
+            with tf.GradientTape() as t1:
+                t1.watch([empty_block, theta])
+                x = tf.concat([empty_block, theta], axis=0)
+                p = reg.compute_nll_penalty(x, None)
+            g_e, g_t = t1.gradient(p, [empty_block, theta])
+            dot = tf.reduce_sum(g_t * v)
+        hvp_e, hvp_t = t2.gradient(dot, [empty_block, theta])
+        return p, g_e, g_t, hvp_e, hvp_t
+
+    rng = np.random.default_rng(7)
+    th = tf.constant(rng.normal(0.0, 2.0, size=len(labels)), dtype=tf.float64)
+    v = tf.constant(rng.normal(0.0, 1.0, size=len(labels)), dtype=tf.float64)
+    p, g_e, g_t, hvp_e, hvp_t = val_grad_hvp(
+        tf.constant(np.zeros(0), dtype=tf.float64), th, v
+    )
+    assert np.isfinite(float(p))
+    assert g_e.shape == (0,) and hvp_e.shape == (0,)
+    h_ana = reg.compute_nll_penalty_hessian(th).numpy()
+    assert np.allclose(hvp_t.numpy(), h_ana @ v.numpy(), rtol=1e-11, atol=1e-11)

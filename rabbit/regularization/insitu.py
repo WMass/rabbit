@@ -155,6 +155,10 @@ class InSituEfficiencyBound(Regularizer):
         self.param_index = None
         self.basis_tf = None
         self.design = None
+        self._slice_start = None
+        self._slice_stop = None
+        self._sorted_pos_np = None
+        self._grouped = None
 
     def set_expectations(self, initial_params, initial_observables, parms=None):
         """Resolve the coefficient names against the current parameter layout.
@@ -165,38 +169,130 @@ class InSituEfficiencyBound(Regularizer):
         """
         found = self.resolve_indices(parms, self.labels, who=type(self).__name__)
         positions = np.array([found[name] for name in self.labels], dtype=np.int64)
+        n_coeff = len(self.labels)
 
-        # The polynomial is linear in the coefficients, so evaluating it is a
-        # matrix product. It used to be written as a gather of n_cells x k
-        # entries whose custom gradient scattered them back with
-        # unsorted_segment_sum -- 700,416 float64 values into 6,538 buckets,
-        # ~107 collisions each. Float64 atomics on a GPU are compare-and-swap
-        # loops, and that one backward op cost 3.9 s per gradient and 7.7 s per
-        # Hessian-vector product against 0.28 s for the entire likelihood
-        # without it: measured 27x, which is ~97% of the fit's wall clock.
-        #
-        # Expanding to a dense [n_cells, n_coeff] matrix removes the scatter.
-        # It is 170x more arithmetic and 986 MB for this model, but it is a
-        # bandwidth-bound matvec of about a millisecond, and its adjoint is
-        # another matvec rather than an atomic scatter. Duplicate entries are
-        # accumulated (idip pads its unused ut slots by repeating an index), so
-        # np.add.at rather than assignment.
-        n_cells, k = self.coeff_index.shape
-        design = np.zeros((n_cells, len(self.labels)), dtype=np.float64)
-        rows = np.repeat(np.arange(n_cells), k)
-        np.add.at(design, (rows, self.coeff_index.ravel()), self.basis.ravel())
-        self.design = tf.constant(design, dtype=self.dtype)
-        logger.debug(
-            f"in-situ bound: dense design {design.shape} "
-            f"({design.nbytes / 1024**3:.2f} GiB), replacing a "
-            f"{n_cells * k}-element scatter"
+        # Sort parameters by their position in the full parameter vector so
+        # contiguous parameter blocks can be extracted with a plain slice
+        # instead of an index gather / segment-sum adjoint.
+        order = np.argsort(positions)
+        sorted_pos = positions[order]
+        inv_order = np.empty_like(order)
+        inv_order[order] = np.arange(n_coeff, dtype=np.int64)
+
+        is_contig = (n_coeff > 0) and bool(np.all(np.diff(sorted_pos) == 1))
+        if is_contig:
+            self._slice_start = int(sorted_pos[0])
+            self._slice_stop = int(sorted_pos[-1]) + 1
+            self.param_index = None
+        else:
+            self._slice_start = None
+            self._slice_stop = None
+            self.param_index = tf.constant(sorted_pos, dtype=tf.int32)
+        self._sorted_pos_np = sorted_pos
+
+        # Remap coeff_index into sorted-coefficient coordinates [0, n_coeff).
+        ci_remapped = inv_order[self.coeff_index]
+        n_cells, k = ci_remapped.shape
+
+        # Group cells sharing the same active coefficient set into a compact
+        # [G, max_c, max_k] tensor with a gather-only two-way adjoint (avoiding
+        # both float64 atomic scatters and a large dense [n_cells, n_coeff]
+        # matrix). Fall back to a dense design matrix for small or highly
+        # overlapping layouts.
+        groups = {}
+        for c_idx in range(n_cells):
+            # Sum duplicate coefficient indices within the row (e.g. idip padding)
+            acc = {}
+            for col, val in zip(ci_remapped[c_idx], self.basis[c_idx]):
+                col_i = int(col)
+                acc[col_i] = acc.get(col_i, 0.0) + float(val)
+            key = tuple(sorted(acc.keys()))
+            groups.setdefault(key, []).append((c_idx, [acc[j] for j in key]))
+
+        G = len(groups)
+        max_c = max((len(v) for v in groups.values()), default=0)
+        max_k = max((len(k_t) for k_t in groups.keys()), default=0)
+
+        # Inverse mapping: for each coefficient j, list of flat (g*max_k + l) slots
+        coeff_slots = [[] for _ in range(n_coeff)]
+        for g_idx, key in enumerate(groups.keys()):
+            for l_idx, j in enumerate(key):
+                coeff_slots[j].append(g_idx * max_k + l_idx)
+        max_deg = max((len(s) for s in coeff_slots), default=0)
+
+        use_grouped = (
+            G > 0
+            and max_c > 0
+            and max_k > 0
+            and max_deg <= 64
+            and (G * max_c * max_k) < (n_cells * n_coeff * 0.5)
         )
 
-        # Only the coefficients themselves are gathered now: 2112 entries, not
-        # 700,416, so the dense-gradient trick below costs nothing. It is still
-        # needed -- tf.gather's IndexedSlices gradient aborts XLA when scattered
-        # into a parameter block that happens to be empty.
-        self.param_index = tf.constant(positions, dtype=tf.int32)
+        if use_grouped:
+            B_grp = np.zeros((G, max_c, max_k), dtype=np.float64)
+            grp_coeff_idx = np.zeros((G, max_k), dtype=np.int32)
+            mask_grp = np.zeros((G, max_c), dtype=bool)
+            effmc_np = self.effmc.numpy()
+            headroom_np = self.headroom.numpy()
+            offset_np = (
+                self.offset.numpy()
+                if self.offset.shape.rank > 0
+                else np.full(n_cells, float(self.offset.numpy()), dtype=np.float64)
+            )
+            effmc_grp = np.zeros((G, max_c), dtype=np.float64)
+            headroom_grp = np.ones((G, max_c), dtype=np.float64)
+            offset_grp = np.zeros((G, max_c), dtype=np.float64)
+
+            for g_idx, (key, entries) in enumerate(groups.items()):
+                grp_coeff_idx[g_idx, : len(key)] = key
+                for local_c, (c_idx, bvals) in enumerate(entries):
+                    B_grp[g_idx, local_c, : len(key)] = bvals
+                    mask_grp[g_idx, local_c] = True
+                    effmc_grp[g_idx, local_c] = effmc_np[c_idx]
+                    headroom_grp[g_idx, local_c] = headroom_np[c_idx]
+                    offset_grp[g_idx, local_c] = offset_np[c_idx]
+
+            inv_slots = np.zeros((n_coeff, max_deg), dtype=np.int32)
+            inv_mask = np.zeros((n_coeff, max_deg), dtype=np.float64)
+            for j, slots in enumerate(coeff_slots):
+                if slots:
+                    inv_slots[j, : len(slots)] = slots
+                    inv_mask[j, : len(slots)] = 1.0
+
+            self._grouped = {
+                "B": tf.constant(B_grp, dtype=self.dtype),
+                "grp_coeff_idx": tf.constant(grp_coeff_idx, dtype=tf.int32),
+                "grp_coeff_idx_np": grp_coeff_idx,
+                "grp_k_lens": np.array(
+                    [len(key) for key in groups.keys()], dtype=np.int32
+                ),
+                "inv_slots": tf.constant(inv_slots, dtype=tf.int32),
+                "inv_mask": tf.constant(inv_mask, dtype=self.dtype),
+                "mask": tf.constant(mask_grp, dtype=tf.bool),
+                "effmc": tf.constant(effmc_grp, dtype=self.dtype),
+                "headroom": tf.constant(headroom_grp, dtype=self.dtype),
+                "offset": tf.constant(offset_grp, dtype=self.dtype),
+                "G": G,
+                "max_k": max_k,
+                "n_coeff": n_coeff,
+            }
+            self.design = None
+            logger.debug(
+                f"in-situ bound: compact grouped basis {(G, max_c, max_k)} "
+                f"({B_grp.nbytes / 1024**2:.1f} MiB, max_deg={max_deg}, "
+                f"contiguous={is_contig}), replacing dense {(n_cells, n_coeff)} "
+                f"({n_cells * n_coeff * 8 / 1024**3:.2f} GiB)"
+            )
+        else:
+            design = np.zeros((n_cells, n_coeff), dtype=np.float64)
+            rows = np.repeat(np.arange(n_cells), k)
+            np.add.at(design, (rows, ci_remapped.ravel()), self.basis.ravel())
+            self.design = tf.constant(design, dtype=self.dtype)
+            self._grouped = None
+            logger.debug(
+                f"in-situ bound: dense design {design.shape} "
+                f"({design.nbytes / 1024**3:.2f} GiB, contiguous={is_contig})"
+            )
         self.basis_tf = None
 
     def _hinge(self, x):
@@ -226,6 +322,30 @@ class InSituEfficiencyBound(Regularizer):
         r = tf.nn.relu(x)
         return r * r * r / (r + self.smooth)
 
+    def _hinge_d2(self, x):
+        """Exact second derivative d^2/dx^2 of ``_hinge(x)``."""
+        if self.smooth <= 0.0:
+            return tf.where(x > 0.0, tf.constant(2.0, dtype=x.dtype), tf.zeros_like(x))
+        if self.smooth_kind == "softplus":
+            s = tf.constant(self.smooth, dtype=x.dtype)
+            u = x / s
+            sig = tf.math.sigmoid(u)
+            sp = tf.math.softplus(u)
+            # d/dx [ (s * sp)^2 ] = 2 s * sp * sig
+            # d^2/dx^2 = 2 * (sig^2 + sp * sig * (1 - sig))
+            return 2.0 * (sig * sig + sp * sig * (1.0 - sig))
+        s = tf.constant(self.smooth, dtype=x.dtype)
+        r = tf.nn.relu(x)
+        denom = r + s
+        d2 = 2.0 * r * (r * r + 3.0 * r * s + 3.0 * s * s) / (denom * denom * denom)
+        return tf.where(x > 0.0, d2, tf.zeros_like(x))
+
+    def _extract_theta(self, params):
+        """Extract the sorted efficiency coefficients from the full parameter vector."""
+        if self._slice_start is not None:
+            return params[self._slice_start : self._slice_stop]
+        return self._gather_dense_grad(params)
+
     def _gather_dense_grad(self, params):
         """Gather the per-cell coefficients with a *dense* gradient.
 
@@ -249,13 +369,57 @@ class InSituEfficiencyBound(Regularizer):
 
         return op(params)
 
+    def _gather_group_theta(self, theta):
+        """Gather theta -> [G, max_k] with a scatter-free gather-reduce adjoint
+        (recursive custom gradient keeps second-order HVPs gather-only)."""
+        grp = self._grouped
+        fwd_idx = grp["grp_coeff_idx"]
+        inv_slots = grp["inv_slots"]
+        inv_mask = grp["inv_mask"]
+
+        @tf.custom_gradient
+        def fwd_op(th):
+            def bwd(dy):
+                return bwd_op(dy)
+
+            return tf.gather(th, fwd_idx), bwd
+
+        @tf.custom_gradient
+        def bwd_op(dy):
+            flat = tf.reshape(dy, [-1])
+            out = tf.reduce_sum(tf.gather(flat, inv_slots) * inv_mask, axis=1)
+
+            def bwd2(dth):
+                return fwd_op(dth)
+
+            return out, bwd2
+
+        return fwd_op(theta)
+
     def compute_nll_penalty(self, params, observables=None):
-        if self.design is None:
+        if self._grouped is None and self.design is None:
             raise RuntimeError(
                 "InSituEfficiencyBound.set_expectations() must run before the "
                 "penalty is evaluated"
             )
-        theta = self._gather_dense_grad(params)  # (n_coeff,)
+        theta = self._extract_theta(params)  # (n_coeff,)
+        if self._grouped is not None:
+            grp = self._grouped
+            theta_g = self._gather_group_theta(theta)  # (G, max_k)
+            pol = tf.einsum("gck,gk->gc", grp["B"], theta_g)  # (G, max_c)
+            sf = 1.0 + grp["offset"] + self.coeff_scale * pol
+            u = grp["effmc"] * sf
+            f_fail = (1.0 - u) / grp["headroom"]
+            mask = grp["mask"]
+            h_fail = self._hinge((self.fail_floor - f_fail) / self.fail_width)
+            penalty = tf.reduce_sum(tf.where(mask, h_fail, tf.zeros_like(h_fail)))
+            if self.pass_floor > 0.0:
+                h_pass = self._hinge((self.pass_floor - sf) / self.pass_width)
+                penalty = penalty + tf.reduce_sum(
+                    tf.where(mask, h_pass, tf.zeros_like(h_pass))
+                )
+            return penalty
+
         pol = tf.linalg.matvec(self.design, theta)  # (n_cells,)
         sf = 1.0 + self.offset + self.coeff_scale * pol
         u = self.effmc * sf
@@ -282,3 +446,101 @@ class InSituEfficiencyBound(Regularizer):
                 self._hinge((self.pass_floor - f_pass) / self.pass_width)
             )
         return penalty
+
+    def compute_nll_penalty_hessian(self, params, n_out=None):
+        """Exact analytical Hessian of ``compute_nll_penalty(params)`` w.r.t. ``params[:n_out]``.
+
+        Does not include the outer ``exp(2 * tau)`` scale factor, matching
+        ``compute_nll_penalty``.
+        """
+        if self._grouped is None and self.design is None:
+            raise RuntimeError(
+                "InSituEfficiencyBound.set_expectations() must run before the "
+                "penalty Hessian is evaluated"
+            )
+        npar = int(params.shape[0]) if n_out is None else int(n_out)
+        dtype = self.dtype
+        theta = self._extract_theta(params)
+
+        if self._grouped is not None:
+            grp = self._grouped
+            theta_g = self._gather_group_theta(theta)  # (G, max_k)
+            pol = tf.einsum("gck,gk->gc", grp["B"], theta_g)  # (G, max_c)
+            sf = 1.0 + grp["offset"] + self.coeff_scale * pol
+            u = grp["effmc"] * sf
+            f_fail = (1.0 - u) / grp["headroom"]
+            z_fail = (self.fail_floor - f_fail) / self.fail_width
+            a_fail = (grp["effmc"] * self.coeff_scale) / (
+                grp["headroom"] * self.fail_width
+            )
+            w_cell = (a_fail * a_fail) * self._hinge_d2(z_fail)
+            if self.pass_floor > 0.0:
+                z_pass = (self.pass_floor - sf) / self.pass_width
+                a_pass = self.coeff_scale / self.pass_width
+                w_cell = w_cell + (a_pass * a_pass) * self._hinge_d2(z_pass)
+            w_cell = tf.where(grp["mask"], w_cell, tf.zeros_like(w_cell))
+
+            # Per-group [G, max_k, max_k] Hessian blocks
+            B = grp["B"]
+            H_g = tf.matmul(B, B * w_cell[:, :, None], transpose_a=True)
+            H_g_np = H_g.numpy()
+
+            # Assemble compact blocks on CPU to avoid GPU float64 atomic scatter
+            pos_np = self._sorted_pos_np
+            g_idx_np = grp["grp_coeff_idx_np"]
+            g_klens = grp["grp_k_lens"]
+            if self._slice_start is not None and self._slice_stop <= npar:
+                n_c = grp["n_coeff"]
+                H_sub = np.zeros((n_c, n_c), dtype=np.float64)
+                for g in range(grp["G"]):
+                    kg = int(g_klens[g])
+                    ids = g_idx_np[g, :kg]
+                    H_sub[np.ix_(ids, ids)] += H_g_np[g, :kg, :kg]
+                pad_lo = self._slice_start
+                pad_hi = npar - self._slice_stop
+                H_sub_tf = tf.constant(H_sub, dtype=dtype)
+                if pad_lo == 0 and pad_hi == 0:
+                    return H_sub_tf
+                return tf.pad(H_sub_tf, [[pad_lo, pad_hi], [pad_lo, pad_hi]])
+            H_full = np.zeros((npar, npar), dtype=np.float64)
+            for g in range(grp["G"]):
+                kg = int(g_klens[g])
+                p_ids = pos_np[g_idx_np[g, :kg]]
+                keep = p_ids < npar
+                if np.any(keep):
+                    kept = p_ids[keep]
+                    blk = H_g_np[g, :kg, :kg][np.ix_(keep, keep)]
+                    H_full[np.ix_(kept, kept)] += blk
+            return tf.constant(H_full, dtype=dtype)
+
+        # Dense fallback
+        pol = tf.linalg.matvec(self.design, theta)
+        sf = 1.0 + self.offset + self.coeff_scale * pol
+        u = self.effmc * sf
+        f_fail = (1.0 - u) / self.headroom
+        z_fail = (self.fail_floor - f_fail) / self.fail_width
+        a_fail = (self.effmc * self.coeff_scale) / (self.headroom * self.fail_width)
+        w_cell = (a_fail * a_fail) * self._hinge_d2(z_fail)
+        if self.pass_floor > 0.0:
+            z_pass = (self.pass_floor - sf) / self.pass_width
+            a_pass = self.coeff_scale / self.pass_width
+            w_cell = w_cell + (a_pass * a_pass) * self._hinge_d2(z_pass)
+
+        active = w_cell > 0.0
+        D_act = tf.boolean_mask(self.design, active)
+        w_act = tf.boolean_mask(w_cell, active)
+        H_sub_tf = tf.matmul(D_act, D_act * w_act[:, None], transpose_a=True)
+        if self._slice_start is not None and self._slice_stop <= npar:
+            pad_lo = self._slice_start
+            pad_hi = npar - self._slice_stop
+            if pad_lo == 0 and pad_hi == 0:
+                return H_sub_tf
+            return tf.pad(H_sub_tf, [[pad_lo, pad_hi], [pad_lo, pad_hi]])
+        H_full = np.zeros((npar, npar), dtype=np.float64)
+        pos_np = self._sorted_pos_np
+        keep = pos_np < npar
+        if np.any(keep):
+            kept = pos_np[keep]
+            H_sub_np = H_sub_tf.numpy()[np.ix_(keep, keep)]
+            H_full[np.ix_(kept, kept)] = H_sub_np
+        return tf.constant(H_full, dtype=dtype)
