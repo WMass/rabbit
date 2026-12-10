@@ -6411,10 +6411,12 @@ class Fitter:
                         else g0_gn.__array__()
                     )
                     g0_norm = float(np.linalg.norm(floating.restrict(g0_int)))
-                    if (
-                        floating.restrict(xval).size == 0
-                        or g0_norm < self.gn_warm_start_gtol
-                    ):
+                    if floating.restrict(xval).size == 0:
+                        logger.debug(
+                            "[minimize] skipping Gauss-Newton warm start: "
+                            "no floating parameters"
+                        )
+                    elif g0_norm < self.gn_warm_start_gtol:
                         logger.debug(
                             f"[minimize] skipping Gauss-Newton warm start: "
                             f"initial ||g|| = {g0_norm:.3e} < {self.gn_warm_start_gtol:.3e}"
