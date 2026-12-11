@@ -266,12 +266,26 @@ def test_tf_trust_exact_caches_and_invalidates_final_hessian(tmp_path):
     dh = f._get_direct_hessian()
     assert _rel_fro(hess_moved, dh.hessian(profile=True)) < 1e-14
 
-    # Changing regularization strength tau must change the cache tag
+    # Changing regularization strength tau or re-arming regularizers invalidates cache
     f.minimize()
     tag_before = f._hess_cache_tag(profile=True)
     f.tau.assign(f.tau.numpy() + 0.5)
     assert f._hess_cache_tag(profile=True) != tag_before
-    f._cached_fit_hess = None
+    f.arm_regularizers()
+    assert f.__dict__.get("_cached_fit_hess") is None
+
+    # Blinding toggle must invalidate _cached_fit_hess and change _hess_cache_tag
+    f_bl = rfitter.Fitter(indata, pm, opts, do_blinding=True)
+    f_bl.set_nobs(indata.data_obs, variances=indata.data_var)
+    f_bl.defaultassign()
+    f_bl.blinding.values_theta = np.full_like(f_bl.blinding.values_theta, 0.25)
+    f_bl.set_blinding_offsets(True)
+    f_bl.minimize()
+    assert f_bl.__dict__.get("_cached_fit_hess") is not None
+    tag_bl = f_bl._hess_cache_tag(profile=True)
+    f_bl.set_blinding_offsets(False)
+    assert f_bl.__dict__.get("_cached_fit_hess") is None
+    assert f_bl._hess_cache_tag(profile=True) != tag_bl
 
     # Changing varnobs on a chisq fit must invalidate a cached entry
     opts_chi2 = make_options(
