@@ -417,3 +417,110 @@ def test_sharded():
     (chi2_1, ndf_1), (chi2_2, ndf_2) = out
     assert ndf_1 == ndf_2 == 20 - 1
     np.testing.assert_allclose(chi2_2, chi2_1, rtol=1e-8)
+
+
+def test_squared_poi_boundary_minimum_and_guards(tmp_path):
+    """A non-negative POI (mu = x^2) pinned at its physical boundary mu = 0
+    must not trigger the off-minimum guard or absorb a degree of freedom,
+    while true off-minimum points and saddle points are still refused."""
+    import pytest
+
+    from rabbit import inputdata, tensorwriter
+    from rabbit.param_models.helpers import load_models
+    from tests.test_sparse_fit import make_options
+
+    # 1. One-bin downward fluctuations: b = 10, s = 1, n in {5, 8, 9}
+    axis1 = hist.axis.Integer(0, 1, name="bin")
+    for obs in (5.0, 8.0, 9.0):
+        w = tensorwriter.TensorWriter()
+        w.add_channel([axis1], "ch0")
+        w.add_data(np.array([obs]), "ch0")
+        w.add_process(np.array([1.0]), "sig", "ch0", signal=True)
+        w.add_process(np.array([10.0]), "bkg", "ch0")
+        w.write(outfolder=str(tmp_path), outfilename=f"onebin_{int(obs)}")
+        indata = inputdata.FitInputData(str(tmp_path / f"onebin_{int(obs)}.hdf5"))
+        opts = make_options(noBinByBinStat=True, allowNegativeParam=False)
+        f = fitter.Fitter(indata, load_models([["Mu"]], indata), opts)
+        f.defaultassign()
+        f.set_nobs(indata.data_obs)
+        f.minimize()
+        chi2, ndf = postfit_chi2(f)
+        assert ndf == 1
+        np.testing.assert_allclose(chi2, (10.0 - obs) ** 2 / 10.0, rtol=1e-6)
+        # Also verify when x is explicitly nudged to a tiny nonzero boundary value
+        f.x.assign(np.array([1e-8], dtype=f.x.numpy().dtype))
+        chi2_tiny, ndf_tiny = postfit_chi2(f)
+        assert ndf_tiny == 1
+        np.testing.assert_allclose(chi2_tiny, (10.0 - obs) ** 2 / 10.0, rtol=1e-6)
+
+        # Off-minimum point away from the boundary is still refused
+        f.x.assign(np.array([0.5], dtype=f.x.numpy().dtype))
+        with pytest.raises(ValueError, match="minimum of this likelihood"):
+            postfit_chi2(f)
+
+    # 2. Saddle point (data above bkg, evaluated near x = 0) is still refused,
+    #    and a small positive interior minimum (n = 10.01) is NOT pinned.
+    w_up = tensorwriter.TensorWriter()
+    w_up.add_channel([axis1], "ch0")
+    w_up.add_data(np.array([15.0]), "ch0")
+    w_up.add_process(np.array([1.0]), "sig", "ch0", signal=True)
+    w_up.add_process(np.array([10.0]), "bkg", "ch0")
+    w_up.write(outfolder=str(tmp_path), outfilename="onebin_up")
+    indata_up = inputdata.FitInputData(str(tmp_path / "onebin_up.hdf5"))
+    f_up = fitter.Fitter(
+        indata_up,
+        load_models([["Mu"]], indata_up),
+        make_options(noBinByBinStat=True, allowNegativeParam=False),
+    )
+    f_up.defaultassign()
+    f_up.set_nobs(indata_up.data_obs)
+    f_up.x.assign(np.array([1e-8], dtype=f_up.x.numpy().dtype))
+    with pytest.raises(ValueError, match="minimum of this likelihood"):
+        postfit_chi2(f_up)
+
+    f_up.set_nobs(np.array([10.01], dtype=np.float64))
+    f_up.defaultassign()
+    f_up.minimize()
+    chi2_int, ndf_int = postfit_chi2(f_up)
+    assert ndf_int == 0
+    np.testing.assert_allclose(chi2_int, 0.0, atol=1e-12)
+
+    # 3. Two-bin card with 5% bkg lnN: data [5, 18], bkg [10, 20], sig [1, 0.5]
+    axis2 = hist.axis.Integer(0, 2, name="bin")
+    w2 = tensorwriter.TensorWriter()
+    w2.add_channel([axis2], "ch0")
+    w2.add_data(np.array([5.0, 18.0]), "ch0")
+    w2.add_process(np.array([1.0, 0.5]), "sig", "ch0", signal=True)
+    w2.add_process(np.array([10.0, 20.0]), "bkg", "ch0")
+    w2.add_norm_systematic("bkg_lnN", "bkg", "ch0", 1.05)
+    w2.write(outfolder=str(tmp_path), outfilename="twobin")
+    indata2 = inputdata.FitInputData(str(tmp_path / "twobin.hdf5"))
+    f2 = fitter.Fitter(
+        indata2,
+        load_models([["Mu"]], indata2),
+        make_options(noBinByBinStat=True, allowNegativeParam=False),
+    )
+    f2.defaultassign()
+    f2.set_nobs(indata2.data_obs)
+    f2.minimize()
+    chi2_2, ndf_2 = postfit_chi2(f2)
+
+    # Must match the same card with sig frozen at 0
+    f2_frz = fitter.Fitter(
+        indata2,
+        load_models([["Mu"]], indata2),
+        make_options(
+            noBinByBinStat=True,
+            allowNegativeParam=False,
+            freezeParameters=["sig"],
+        ),
+    )
+    f2_frz.defaultassign()
+    f2_frz.set_nobs(indata2.data_obs)
+    x_frz = f2_frz.x.numpy()
+    x_frz[0] = 0.0
+    f2_frz.x.assign(x_frz)
+    f2_frz.minimize()
+    chi2_frz, ndf_frz = postfit_chi2(f2_frz)
+    assert ndf_2 == ndf_frz == 2
+    np.testing.assert_allclose(chi2_2, chi2_frz, rtol=1e-6)

@@ -4561,6 +4561,8 @@ class Fitter:
         terms["score_x0"], terms["score_n"] = t2.jacobian(
             score, [self.x0, self.nobs], unconnected_gradients="zero"
         )
+        if not self.param_model.allowNegativeParam and self.param_model.npoi > 0:
+            terms["poi_x"] = self.blinding.apply_poi(self.x[: self.param_model.npoi])
 
         if beta is not None:
             dense_beta = dense_beta or self.covarianceFit
@@ -4712,6 +4714,39 @@ class Fitter:
 
         b = np.concatenate(blocks_b, axis=1)
         k = np.concatenate(blocks_k, axis=1)
+        # With allowNegativeParam=False (the default), a POI is stored as
+        # mu = x^2 >= 0. At a physical boundary minimum (mu -> 0 with positive
+        # one-sided score dL/dmu > 0), dmu/dx = 2x vanishes: under small data
+        # fluctuations the minimum stays pinned at mu = 0 and contributes no
+        # fitted direction, just like a gamma beta pinned at beta = 0 above.
+        # Normalizing the tiny row K_x = 2x K_mu would cancel 2x, project out
+        # an inactive direction, and turn the positive boundary slope dL/dmu
+        # into an O(1) sigma off-minimum error whenever the minimizer stops at
+        # x ~ 1e-15..1e-8 instead of exact zero.
+        if (
+            not self.param_model.allowNegativeParam
+            and self.param_model.npoi > 0
+            and "poi_x" in t
+        ):
+            poi_x = t["poi_x"]
+            tol = 0.01
+            for pos, idx in enumerate(fl):
+                if idx >= self.param_model.npoi:
+                    break
+                x_eff = float(poi_x[idx])
+                norm_k = float(np.linalg.norm(k[pos]))
+                if norm_k <= 0.0 or x_eff == 0.0:
+                    continue
+                # Using K_x = 2 x K_mu and g_x = 2 x g_mu:
+                #   d_boundary = mu * ||K_mu|| = 0.5 * |x| * ||K_x||
+                #   s_poi      = g_mu / ||K_mu|| = sign(x) * g_x / ||K_x||
+                #   2 * DeltaL = 2 * mu * g_mu = x * g_x
+                d_boundary = 0.5 * abs(x_eff) * norm_k
+                x_score = x_eff * float(score[pos])
+                s_poi = x_score / (abs(x_eff) * norm_k)
+                if s_poi > d_boundary and d_boundary <= tol and x_score <= tol * tol:
+                    k[pos] = 0.0
+                    score[pos] = 0.0
         if scores_beta is not None:
             k = np.concatenate([k, scores_beta], axis=0)
         cov = covariance_outside_scores(b, k, score, cache=self._score_basis_cache)
