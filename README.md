@@ -220,6 +220,75 @@ Custom Param models can be defined.
 They can be specified with the full path to the custom mapping e.g. `--paramModel custom_model.MyCustomModel`. 
 The path must be accessible from your `$PYTHONPATH` variable and an `__init__.py` file must be in the directory.
 
+## Asymptotic upper limits
+
+For a signal-strength parameter named `sig`, the following commands produce
+the five expected background-only quantiles, then the observed limit and its
+data-conditioned expected bands. A CLs threshold of 0.05 gives a 95% upper limit.
+
+```bash
+rabbit_limit.py input.hdf5 --asymptoticLimits sig -t -1 -o expected/
+rabbit_limit.py input.hdf5 --asymptoticLimits sig -t 0 --unblind sig -o observed/
+```
+
+The likelihood mode follows the bounded, one-sided asymptotic CLs construction
+used by [CMS Combine](https://cms-analysis.github.io/HiggsAnalysis-CombinedLimit/latest/part3/commonstatsmethods/#asymptotic-frequentist-limits).
+At each trial signal strength rabbit profiles the observed and background-only
+Asimov likelihoods. A downward fluctuation uses the likelihood at zero signal
+as its reference and the corresponding bounded-statistic tails.
+The limit CLI always enables `--allowNegativeParam` and uses linear
+signal-strength coordinates because the derivative of the squared
+parametrization vanishes at zero. This permits negative unconditional estimates
+while retaining the background hypothesis as the lower bound on the upper limit.
+This setting applies to every signal strength in the model. Untested floating
+strengths can consequently go negative while profiling and can absorb a
+contribution from the tested signal in a shared bin. To hold an untested
+signal at a specified strength, use `--expectSignal other 1 --freezeParameters other`.
+Custom parameter models must honor the linear-storage choice for a tested POI.
+Python callers of `Fitter.profiled_nll_at_poi` can also profile a
+square-root-stored POI by supplying the physical signal strength. Direct
+physical profiles require the tested parameter to be unblinded.
+With multiple tested parameters, the common Asimov dataset sets all of them
+to zero, and each limit profiles the other floating parameters.
+
+For observed limits, the background-only fit determines the nuisance values
+used to generate Asimov counts and auxiliary measurements. Gaussian,
+bin-by-bin, and external quadratic constraints are centered on this point.
+Each external quadratic retains its input Hessian, including correlations.
+For expected-only runs, these come from the model defaults. A supplied
+chi-square data variance is retained for the Asimov measurement.
+`--modes gaussian` uses quadratic profiles with the observed and Asimov
+postfit standard errors. When the signal-sensitive bins are empty and the
+data cannot determine an unrestricted Gaussian error, rabbit checks that the
+observed profile rises from the physical boundary. The likelihood limit then
+uses the conditional NLL at the boundary. The Gaussian approximation uses
+the observed profile slope there and the background Asimov variance.
+For a model with several signal strengths, rabbit checks each floating strength
+separately. A strength that affects only independent empty bins and has zero
+observed curvature is held at zero while fitting the other strengths to data.
+Its own limit uses the boundary profile. The background Asimov scans still
+profile the other floating strengths, and strengths identified by the data
+can take negative values in the observed fit. If the empty bins are shared
+between signals, or a combination of strengths has singular curvature, rabbit
+reports the affected parameters.
+`--modes likelihood` uses numerical profiles.
+Both modes use asymptotic tail probabilities. MC-stat de-biased fits apply
+rabbit's curvature-to-sandwich variance correction separately for each dataset.
+
+To limit a scalar mapped yield, add e.g. `-m Project signal_masked` and name
+the parameter that defines the background hypothesis with `--asymptoticLimits`.
+The fit constrains the mapped yield directly, with bin-by-bin parameters
+evaluated at their analytically profiled values. The reported limit is in yield
+units and uses the background prediction of that mapping as its lower boundary.
+A process selection such as `-m Select ch0 sig` limits the signal yield in
+a one-bin channel, while `-m Select ch0` limits its total yield.
+Observed mapped limits require unblinding all blinded parameters.
+
+The output file `limits.hdf5` contains `{mode}_asymptoticLimits_expected`
+with parameter, CLs threshold and background quantile axes (2.5%, 16%, 50%,
+84%, 97.5%). Runs on observed data or generated toys also write
+`{mode}_asymptoticLimits_observed` with the first two axes.
+
 ## Fit diagnostics
 
 Parameter values and their uncertainties:

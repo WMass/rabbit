@@ -2,6 +2,10 @@ import numpy as np
 import scipy
 
 
+class CurvatureError(ValueError):
+    """The Hessian could not be factored as a positive-definite matrix."""
+
+
 # as scipy.linalg.cho_factor but with the other half of the matrix zeroed for downstream use
 def cho_factor_clean(a, lower=False, overwrite_a=False, check_finite=True):
     c = scipy.linalg.cholesky(
@@ -34,10 +38,10 @@ def scipy_edmval_cov(grad, hess):
     # FIXME catch this exception to mark failed toys and continue
     try:
         chol = cho_factor_clean(hess, lower=False)
-    except scipy.linalg.LinAlgError:
-        raise ValueError(
+    except (scipy.linalg.LinAlgError, ValueError) as exc:
+        raise CurvatureError(
             "Cholesky decomposition failed, Hessian is not positive-definite"
-        )
+        ) from exc
 
     gradv = grad[..., None]
     edmval = 0.5 * gradv.T @ scipy.linalg.cho_solve(chol, gradv)

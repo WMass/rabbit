@@ -2,7 +2,12 @@ import math
 
 import tensorflow as tf
 
-from .scipyhelpers import scipy_cond_number, scipy_edmval, scipy_edmval_cov
+from .scipyhelpers import (
+    CurvatureError,
+    scipy_cond_number,
+    scipy_edmval,
+    scipy_edmval_cov,
+)
 
 
 def simple_sparse_slice0end(in_sparse, end):
@@ -112,15 +117,23 @@ def is_on_gpu(tensor):
     return device_type == "GPU"
 
 
-def tf_edmval_cov(grad, hess):
-    # use a Cholesky decomposition to easily detect the non-positive-definite case
-    chol = tf.linalg.cholesky(hess)
-
-    # FIXME catch this exception to mark failed toys and continue
-    if tf.reduce_any(tf.math.is_nan(chol)).numpy():
-        raise ValueError(
+def curvature_cholesky(hess):
+    # A failed TensorFlow factorization can raise or return non-finite pivots,
+    # depending on the kernel/device. Both signal the same curvature failure.
+    try:
+        chol = tf.linalg.cholesky(hess)
+    except tf.errors.InvalidArgumentError as exc:
+        raise CurvatureError("Hessian Cholesky factorization failed") from exc
+    pivots = tf.linalg.diag_part(chol)
+    if not tf.reduce_all(tf.math.is_finite(pivots) & (pivots > 0)).numpy():
+        raise CurvatureError(
             "Cholesky decomposition failed, Hessian is not positive-definite"
         )
+    return chol
+
+
+def tf_edmval_cov(grad, hess):
+    chol = curvature_cholesky(hess)
 
     gradv = grad[..., None]
     edmval = 0.5 * tf.linalg.matmul(

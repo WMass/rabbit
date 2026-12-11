@@ -163,6 +163,20 @@ class Blinding(_OffsetApplication):
         )
         self._init_values(unblind, blinding_group)
 
+    def blinded_parameter_mask(self, *, armed=True):
+        """Which fit coordinates have active offsets, or drawn offsets before arming."""
+        if not self.enabled:
+            return np.zeros(self.param_model.nparams + self.indata.nsyst, dtype=bool)
+        poi = self.offsets_poi_add if armed else self.values_poi_add
+        theta = self.offsets_theta if armed else self.values_theta
+        return np.concatenate(
+            [
+                np.asarray(poi) != 0,
+                np.zeros(self.param_model.npou, dtype=bool),
+                np.asarray(theta) != 0,
+            ]
+        )
+
     def _arm(self, blind=True):
         """Arm or disarm the offsets. Does NOT touch the fit coordinate.
 
