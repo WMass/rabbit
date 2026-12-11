@@ -173,6 +173,12 @@ class Fitter:
         self.earlyStopping = options.earlyStopping
         self.stallRelTol = getattr(options, "stallRelTol", 0.0)
         self.globalImpactsFromJVP = globalImpactsFromJVP
+        self.global_impacts_eager = getattr(options, "globalImpactsEager", "auto")
+        if self.global_impacts_eager not in ("auto", "on", "off"):
+            raise ValueError(
+                f"Invalid globalImpactsEager={self.global_impacts_eager!r}; "
+                "expected one of 'auto', 'on', 'off'."
+            )
 
         if self.indata.systematic_type not in Fitter.valid_systematic_types:
             raise RuntimeError(
@@ -3912,19 +3918,37 @@ class Fitter:
             mcstat_extra_var=mcstat_extra_var,
         )
 
-    def global_impacts_parms(self, cov=None, mcstat_extra_var=None):
+    def _use_eager_global_impacts(self, eager=None):
+        if self.indata.sparse:
+            if eager is True or (eager is None and self.global_impacts_eager == "on"):
+                logger.warning(
+                    "Ignoring eager global impacts for sparse tensor; "
+                    "using @tf.function graph mode."
+                )
+            return False
+        if eager is not None:
+            return bool(eager)
+        if self.global_impacts_eager == "on":
+            return True
+        if self.global_impacts_eager == "off":
+            return False
+        # "auto": eager avoids @tf.function tracing overhead when no inner
+        # pfor/Jacobian loop is needed (bin-by-bin stat disabled, or forward-
+        # mode JVP with at most one POI/NOI target).
+        if not self.bbstat.enabled:
+            return True
+        n_targets = self.param_model.npoi + len(self.indata.noiidxs)
+        return bool(self.globalImpactsFromJVP and n_targets <= 1)
+
+    def global_impacts_parms(self, cov=None, mcstat_extra_var=None, eager=None):
         # cov: covariance to decompose (default self.cov). For a de-biased fit
         # pass the de-biased CURVATURE covariance so the global-impact groups
         # (theta0 / nobs / beta0 / syst) decompose it consistently.
-        # Dense fits run eagerly: called once per fit, whereas tracing
-        # ForwardAccumulator inside @tf.function costs ~18 s on a 17k-bin WMass
-        # model for ~0.04 s of GPU work. Sparse fits stay in graph mode so
-        # CSRSparseMatrix variant handles have static shape/dtype in pfor.
-        if self.indata.sparse:
-            return self._global_impacts_parms_graph(
+        if self._use_eager_global_impacts(eager=eager):
+            return self._global_impacts_parms_impl(
                 cov=cov, mcstat_extra_var=mcstat_extra_var
             )
-        return self._global_impacts_parms_impl(
+        return self._global_impacts_parms_graph(
             cov=cov, mcstat_extra_var=mcstat_extra_var
         )
 

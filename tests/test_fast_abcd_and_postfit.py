@@ -202,14 +202,14 @@ def test_stat_block_impacts_and_fast_global_impacts_match_reference(tmp_path):
     indata = inputdata.FitInputData(str(path), None)
     pm = pmh.load_models([["ABCDIsoMT", "Fake", "ch0"]], indata)
 
-    opts_hvp = make_options(
-        hvpBatch=8, binByBinStatType="gamma", globalImpactsFromJVP=True
+    opts_hvp = make_options(hvpBatch=8, binByBinStatType="gamma")
+    opts_jac = make_options(hvpBatch=-1, binByBinStatType="gamma")
+    f_hvp = rfitter.Fitter(
+        indata, pm, opts_hvp, globalImpactsFromJVP=True, do_blinding=False
     )
-    opts_jac = make_options(
-        hvpBatch=-1, binByBinStatType="gamma", globalImpactsFromJVP=False
+    f_jac = rfitter.Fitter(
+        indata, pm, opts_jac, globalImpactsFromJVP=False, do_blinding=False
     )
-    f_hvp = rfitter.Fitter(indata, pm, opts_hvp, do_blinding=False)
-    f_jac = rfitter.Fitter(indata, pm, opts_jac, do_blinding=False)
 
     rng = np.random.default_rng(23)
     x0 = f_hvp.x.numpy() + rng.normal(0.0, 0.03, size=f_hvp.x.shape)
@@ -310,3 +310,108 @@ def test_cov_twohalf_sandwich_frozen_params_does_not_reuse_stale_cov(tmp_path):
     rep = np.asarray(f.mcstat_reported_cov(bread_reg, cov_curv, covMode="observed"))
     ref = np.asarray(f.cov_twohalf_sandwich(bread_reg, covMode="observed", Ainv=None))
     np.testing.assert_allclose(rep, ref, rtol=1e-13, atol=1e-13)
+
+
+def test_global_impacts_eager_guard_and_toggle(tmp_path):
+    from tests.test_sparse_fit import make_options, make_test_tensor
+
+    dense_dir = tmp_path / "dense"
+    sparse_dir = tmp_path / "sparse"
+    dense_dir.mkdir()
+    sparse_dir.mkdir()
+    dense_path = make_test_tensor(dense_dir, sparse=False)
+    sparse_path = make_test_tensor(sparse_dir, sparse=True)
+
+    ind_dense = inputdata.FitInputData(str(dense_path), None)
+    ind_sparse = inputdata.FitInputData(str(sparse_path), None)
+    pm_dense = pmh.load_models([["Mu"]], ind_dense)
+    pm_sparse = pmh.load_models([["Mu"]], ind_sparse)
+
+    # Dense single-target JVP -> auto selects eager
+    f_auto = rfitter.Fitter(
+        ind_dense,
+        pm_dense,
+        make_options(binByBinStatType="gamma", globalImpactsEager="auto"),
+        globalImpactsFromJVP=True,
+    )
+    assert f_auto._use_eager_global_impacts() is True
+    assert f_auto._use_eager_global_impacts(eager=False) is False
+    assert f_auto._use_eager_global_impacts(eager=True) is True
+
+    # Dense JVP=False -> auto selects graph (avoid Python bin loop in jacobian)
+    f_nojvp = rfitter.Fitter(
+        ind_dense,
+        pm_dense,
+        make_options(binByBinStatType="gamma", globalImpactsEager="auto"),
+        globalImpactsFromJVP=False,
+    )
+    assert f_nojvp._use_eager_global_impacts() is False
+
+    # Dense multi-target (npoi + nnoi > 1) with bbstat -> auto selects graph
+    ind_multi = inputdata.FitInputData(str(dense_path), None)
+    ind_multi.noiidxs = np.array([0], dtype=np.int32)
+    f_multi = rfitter.Fitter(
+        ind_multi,
+        pmh.load_models([["Mu"]], ind_multi),
+        make_options(binByBinStatType="gamma", globalImpactsEager="auto"),
+        globalImpactsFromJVP=True,
+    )
+    assert f_multi._use_eager_global_impacts() is False
+
+    # Dense without bin-by-bin stat -> auto selects eager even for multi-target
+    f_nobb = rfitter.Fitter(
+        ind_multi,
+        pmh.load_models([["Mu"]], ind_multi),
+        make_options(noBinByBinStat=True, globalImpactsEager="auto"),
+        globalImpactsFromJVP=False,
+    )
+    assert f_nobb._use_eager_global_impacts() is True
+
+    # Explicit "on" / "off" options override auto on dense models
+    f_off = rfitter.Fitter(
+        ind_dense,
+        pm_dense,
+        make_options(binByBinStatType="gamma", globalImpactsEager="off"),
+        globalImpactsFromJVP=True,
+    )
+    assert f_off._use_eager_global_impacts() is False
+    f_on = rfitter.Fitter(
+        ind_dense,
+        pm_dense,
+        make_options(binByBinStatType="gamma", globalImpactsEager="on"),
+        globalImpactsFromJVP=False,
+    )
+    assert f_on._use_eager_global_impacts() is True
+
+    # Sparse always stays in graph mode even when eager is requested
+    f_sparse = rfitter.Fitter(
+        ind_sparse,
+        pm_sparse,
+        make_options(binByBinStatType="gamma", globalImpactsEager="on"),
+        globalImpactsFromJVP=True,
+    )
+    assert f_sparse._use_eager_global_impacts() is False
+    assert f_sparse._use_eager_global_impacts(eager=True) is False
+
+    # Invalid option raises ValueError
+    with pytest.raises(ValueError, match="globalImpactsEager"):
+        rfitter.Fitter(
+            ind_dense,
+            pm_dense,
+            make_options(globalImpactsEager="invalid"),
+        )
+
+    # Eager and graph outputs match to machine precision
+    f_auto.set_nobs(ind_dense.data_obs, variances=ind_dense.data_var)
+    f_auto.defaultassign()
+    f_auto._profile_beta()
+    _, _, hess = f_auto.loss_val_grad_hess()
+    cov = tf.linalg.inv(hess)
+    imp_e, grp_e = f_auto.global_impacts_parms(cov=cov, eager=True)
+    imp_g, grp_g = f_auto.global_impacts_parms(cov=cov, eager=False)
+    np.testing.assert_allclose(
+        np.asarray(imp_e), np.asarray(imp_g), rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        np.asarray(grp_e), np.asarray(grp_g), rtol=1e-13, atol=1e-13
+    )

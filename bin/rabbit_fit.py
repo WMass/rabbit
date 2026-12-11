@@ -251,6 +251,20 @@ def make_parser():
         """,
     )
     parser.add_argument(
+        "--globalImpactsEager",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help=(
+            "Execution mode for global_impacts_parms: "
+            "'auto' (default) runs eagerly for dense models when no inner pfor/Jacobian "
+            "loop is needed (--noBinByBinStat, or JVP mode with at most one POI/NOI target) "
+            "and uses @tf.function graph mode otherwise (sparse models, "
+            "--globalImpactsDisableJVP, or multi-target fits); "
+            "'on' forces eager mode (falling back to graph mode for sparse models); "
+            "'off' forces @tf.function graph mode (useful across many toys/pseudodata sets)."
+        ),
+    )
+    parser.add_argument(
         "--nonProfiledImpacts",
         default=False,
         action="store_true",
