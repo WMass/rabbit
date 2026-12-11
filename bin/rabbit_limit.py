@@ -48,7 +48,7 @@ def make_parser():
         nargs="+",
         default=[0.05],
         type=float,
-        help="CLs thresholds (0.05 gives a 95% upper limit)",
+        help="CLs thresholds (0.05 gives a 95%% upper limit)",
     )
 
     return parser
@@ -275,17 +275,58 @@ def _empty_signal_boundaries(fit, tested, mapping):
     finally:
         fit.x.assign(original)
 
-    _check_empty_bin_independence(fit, pinned, support, tested, mapping)
+    _check_empty_bin_independence(fit, pinned, support, nonnegative, tested, mapping)
     return pinned
 
 
-def _check_empty_bin_independence(fit, pinned, support, tested, mapping):
-    """A boundary held in another target's profile must be identifiable separately."""
+def _has_monotone_empty_boundary(fit, idx, nonnegative):
+    """Whether mu_idx = 0 minimizes the empty-bin NLL over mu_idx >= 0 for any
+    values of the other parameters whose bin means stay nonnegative.
+
+    In empty bins (n_b = 0) with multiplicative (log_normal) systematics and a
+    nonnegative template, each touched bin contributes lambda_b (or
+    k*beta0*log(1 + lambda_b/k) for static gamma-lite bbstat) to the NLL, so
+    dNLL/dmu_idx = sum_b s_{ib}(theta) * w_b >= 0 regardless of shared POIs or
+    nuisances, provided no prior, external term, regularizer, or debiasing term
+    acts on mu_idx and bin means stay nonnegative (checked at the best fit and
+    at every scan point by valid_limit_means()).
+    """
+    if (
+        type(fit.param_model) is not Mu
+        or not fit.param_model.allowNegativeParam
+        or idx >= fit.param_model.npoi
+    ):
+        return False
+    if idx not in nonnegative:
+        return False
+    if fit.indata.systematic_type != "log_normal":
+        return False
+    if float(fit.cw[idx]) != 0.0:
+        return False
+    if len(fit.regularizers) > 0 or fit.mcstat_debias_active:
+        return False
+    if any(idx in t["indices"].numpy() for t in fit.external_terms + fit.mcstat_terms):
+        return False
+    if fit.bbstat.enabled and not (
+        fit.bbstat.binByBinStatMode == "lite"
+        and fit.bbstat.binByBinStatType == "gamma"
+        and not fit.bbstat.dynamic
+    ):
+        return False
+    return True
+
+
+def _check_empty_bin_independence(fit, pinned, support, nonnegative, tested, mapping):
+    """Verify each empty-bin boundary held fixed stays at zero across profiles."""
     names = fit.parms.astype(str)
     blinded = fit.blinding.blinded_parameter_mask()
     for idx in pinned:
         if blinded[idx]:
             raise ValueError(f"Empty-bin boundary for {names[idx]} requires unblinding")
+        if _has_monotone_empty_boundary(fit, idx, nonnegative) and (
+            all(i == idx for i in tested) or mapping is None
+        ):
+            continue
         overlap = [
             j
             for j in support
