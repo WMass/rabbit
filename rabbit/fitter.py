@@ -1851,7 +1851,7 @@ class Fitter:
     def hess_meat(self):
         """Dense Hessian of _compute_nll_meat (batched under --hvpBatch)."""
         dh = self._get_direct_hessian()
-        if dh is not None:
+        if dh is not None and hasattr(dh, "hessian_meat"):
             return dh.hessian_meat()
         return self._scalar_hessian("meat", self._compute_nll_meat)
 
@@ -2886,7 +2886,7 @@ class Fitter:
         of an [nbins] output costs one backward pass per bin, i.e. O(nbins^2)).
         """
         dh = self._get_direct_hessian()
-        if dh is not None:
+        if dh is not None and hasattr(dh, "fisher"):
             return tf.cast(dh.fisher(debiased=debiased), hess_obj.dtype)
         shift = self._scalar_hessian(
             f"gn_shift_{debiased}", lambda: self._gn_shift(debiased)
