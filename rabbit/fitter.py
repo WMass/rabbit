@@ -223,6 +223,7 @@ class Fitter:
         self.hessian_from_hvp = hvp_batch is not None
         # `or 256` would turn an explicit 0 into the default; test None
         self.hvp_batch = 256 if hvp_batch is None else int(hvp_batch)
+        self.use_direct_hessian = not getattr(options, "noDirectHessian", False)
         # Optional parameter preconditioning (see rabbit/preconditioner.py).
         # getattr so callers that build options objects by hand keep working.
         # Parameter snapshots (see rabbit/snapshot.py). Everything the fit has
@@ -5406,6 +5407,9 @@ class Fitter:
         jit = self.jit_compile
         # the kept set of the other de-biasing setting is now stale
         self._mcstat_tf_standby = None
+        # parameter layout or model may have changed (e.g. init_fit_parms)
+        self._direct_hessian = None
+        self._cached_fit_hess = None
 
         self.loss_val = tf.function(jit_compile=jit)(self._val)
         self.loss_val_grad = tf.function(jit_compile=jit)(self._val_grad)
