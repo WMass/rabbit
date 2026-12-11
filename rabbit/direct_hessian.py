@@ -675,6 +675,10 @@ class DirectHessianBuilder:
         term is a bounded split-logk fold (``logsnorm = logsnorm_full + b(d)``).
         ``stat_only_nstat``: if not None, compute only the leading
         ``[nstat, nstat]`` submatrix (used by ``impacts_parms`` for ``hess_no_bbb``).
+        ``gauss_newton``: if True, drop second-order residual terms and clamp the
+        per-bin curvature matrix to be positive semidefinite so the likelihood
+        (and Gaussian-prior) curvature is guaranteed PSD; parameter-only
+        regularizer Hessians are added unchanged (PSD for convex regularizers).
         """
         fitter = self.fitter
         nbins = fitter.indata.nbins

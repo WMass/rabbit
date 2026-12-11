@@ -624,10 +624,14 @@ def common_parser():
         default=False,
         action="store_true",
         help="Run a Gauss-Newton trust-region warm-start stage before exact-Hessian "
-        "minimization (applies to dense-Hessian --minimizerMethod values when the "
-        "direct analytical Hessian builder is available). Uses the exact NLL value "
-        "and gradient with a positive-semidefinite Gauss-Newton Hessian to descend "
-        "rapidly from far away, then polishes to convergence with the exact Hessian.",
+        "minimization. Applies to dense-Hessian --minimizerMethod values "
+        "(tf-trust-exact, trust-exact, dogleg) when the direct analytical Hessian "
+        "builder is available (e.g. Ones, ABCDIsoMT, ExtendedABCDIsoMT, "
+        "SmoothABCDIsoMT, SmoothExtendedABCDIsoMT on dense tensors). Uses the exact "
+        "NLL value and gradient with a positive-semidefinite Gauss-Newton likelihood "
+        "curvature (plus exact parameter-only regularizer Hessians, which remain "
+        "PSD for convex regularizers) to descend rapidly from far away, then "
+        "polishes to convergence with the exact Hessian.",
     )
     parser.add_argument(
         "--gnWarmStartGtol",
@@ -640,7 +644,9 @@ def common_parser():
         "--gnWarmStartMaxiter",
         type=int,
         default=150,
-        help="Maximum outer iterations for the --gnWarmStart stage (default: 150).",
+        help="Maximum outer iterations for the --gnWarmStart stage (default: 150). "
+        "Capped at --minimizerMaxiter when set; Stage 2 then receives the full "
+        "--minimizerMaxiter budget.",
     )
     parser.add_argument(
         "--forceLinear",
