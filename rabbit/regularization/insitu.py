@@ -177,7 +177,13 @@ class InSituEfficiencyBound(Regularizer):
         # effMC_max < 1, so this is bounded away from zero.
         self.headroom = tf.constant(1.0 - effmc, dtype=dtype)
         self.basis = np.asarray(bundle["basis"], dtype=np.float64)
-        self.coeff_index = np.asarray(bundle["coeff_index"], dtype=np.int64)
+        raw_coeff_index = np.asarray(bundle["coeff_index"])
+        if not np.issubdtype(raw_coeff_index.dtype, np.integer):
+            raise ValueError(
+                f"{AUX_NAME}: coeff_index must have an integer dtype, "
+                f"got {raw_coeff_index.dtype}"
+            )
+        self.coeff_index = raw_coeff_index.astype(np.int64)
         if self.basis.ndim != 2 or self.coeff_index.ndim != 2:
             raise ValueError(
                 f"{AUX_NAME}: basis and coeff_index must be 2-dimensional, "

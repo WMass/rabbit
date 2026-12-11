@@ -548,6 +548,8 @@ def test_bundle_and_option_validation():
         {**_base(), "coeff_index": np.array([[-1, 1], [0, 1]])},
         # out-of-range coeff_index
         {**_base(), "coeff_index": np.array([[0, 2], [0, 1]])},
+        # non-integer coeff_index (must not silently truncate floats)
+        {**_base(), "coeff_index": np.array([[0.5, 1.0], [0.0, 1.0]])},
         # wrong offset shape
         {**_base(), "offset": np.array([0.0, 0.0, 0.0])},
     ]
