@@ -560,6 +560,12 @@ def test_bundle_and_option_validation():
     for kw in (
         {"smoothKind": "Softplus"},
         {"smoothKind": "unknown"},
+        {"failFloor": 1.0},
+        {"failFloor": -0.1},
+        {"failFloor": np.nan},
+        {"passFloor": 1.0},
+        {"passFloor": -0.1},
+        {"passFloor": np.inf},
         {"failWidth": 0.0},
         {"passWidth": -0.1},
         {"smooth": -1.0},

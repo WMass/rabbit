@@ -124,6 +124,22 @@ class InSituEfficiencyBound(Regularizer):
         self.pass_width = float(passWidth)
         self.smooth = float(smooth)
         self.smooth_kind = str(smoothKind)
+        if (
+            not np.isfinite(self.fail_floor)
+            or self.fail_floor < 0.0
+            or self.fail_floor >= 1.0
+        ):
+            raise ValueError(
+                f"{AUX_NAME}: failFloor must lie in [0, 1), got {failFloor}"
+            )
+        if (
+            not np.isfinite(self.pass_floor)
+            or self.pass_floor < 0.0
+            or self.pass_floor >= 1.0
+        ):
+            raise ValueError(
+                f"{AUX_NAME}: passFloor must lie in [0, 1), got {passFloor}"
+            )
         if not np.isfinite(self.fail_width) or self.fail_width <= 0.0:
             raise ValueError(f"{AUX_NAME}: failWidth must be positive, got {failWidth}")
         if not np.isfinite(self.pass_width) or self.pass_width <= 0.0:
