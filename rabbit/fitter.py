@@ -1043,6 +1043,7 @@ class Fitter:
         if not self.blinding.enabled:
             return
         self.blinding._arm(blind)
+        self._cached_fit_hess = None
         if not blind:
             return
 
@@ -1366,6 +1367,7 @@ class Fitter:
                 parms=self.parms,
             )
         self._regularizers_armed = True
+        self._cached_fit_hess = None
         # The hard constraints resolve their positions by name too, so every
         # site that re-arms after a layout change (defaultassign, the saturated
         # test's re-init) covers them as well.
@@ -5556,6 +5558,16 @@ class Fitter:
             self.bbstat.beta0.numpy().tobytes() if self.bbstat.enabled else b"",
             self.mcstat_asimov_g0.numpy().tobytes() if asimov_on else b"",
             self.mcstat_asimov_x0.numpy().tobytes() if asimov_on else b"",
+            (
+                self.blinding.offsets_poi_add.numpy().tobytes()
+                if self.blinding.enabled and self.blinding.offsets_poi_add is not None
+                else b""
+            ),
+            (
+                self.blinding.offsets_theta.numpy().tobytes()
+                if self.blinding.enabled and self.blinding.offsets_theta is not None
+                else b""
+            ),
         )
 
     def loss_val_grad_hess(self, profile=True):
