@@ -71,8 +71,16 @@ def test_gauss_newton_matches_exact_at_zero_residual_and_is_psd_far_away(
         assert min_eig >= -1e-10, f"H_GN is not PSD: min eig = {min_eig}"
 
 
-@pytest.mark.parametrize("method", ["tf-trust-exact", "trust-exact"])
-@pytest.mark.parametrize("ndevices", [1, 2])
+@pytest.mark.parametrize(
+    "method,ndevices",
+    [
+        ("tf-trust-exact", 1),
+        ("tf-trust-exact", 2),
+        ("trust-exact", 1),
+        ("trust-exact", 2),
+        ("dogleg", 1),
+    ],
+)
 def test_gn_warm_start_converges_to_exact_minimum_and_caches_exact_hessian(
     method, ndevices
 ):
@@ -80,8 +88,12 @@ def test_gn_warm_start_converges_to_exact_minimum_and_caches_exact_hessian(
     the same minimum as pure exact Newton, and caches only the Stage 2 exact
     Hessian for postfit reuse."""
     with tempfile.TemporaryDirectory() as tmpdir:
+        # dogleg requires a positive-definite Hessian and can fail at indefinite
+        # starts without --gnWarmStart; compare its GN-warm-started solution
+        # against exact trust-exact reference.
+        ref_method = "trust-exact" if method == "dogleg" else method
         f_ref = _build_abcd_fitter(
-            tmpdir, symmetric=True, ndevices=ndevices, minimizerMethod=method
+            tmpdir, symmetric=True, ndevices=ndevices, minimizerMethod=ref_method
         )
         f_gn = _build_abcd_fitter(
             tmpdir,
@@ -181,19 +193,39 @@ def test_gn_warm_start_with_frozen_params_and_preconditioning():
         )
 
 
-def test_gn_warm_start_degrades_gracefully_when_unsupported():
+def test_gn_warm_start_degrades_gracefully_when_unsupported(caplog):
     """Unsupported methods (e.g. trust-krylov) or models without direct Hessian
-    warn and still converge cleanly via the standard minimizer."""
+    warn once per fitter instance, skip Stage 1, and converge cleanly."""
+    import logging
+
     with tempfile.TemporaryDirectory() as tmpdir:
         fname = make_test_tensor(tmpdir)
         indata = inputdata.FitInputData(fname)
         pm = load_model("Mu", indata)  # non-ABCD -> no direct Hessian
 
-        for method in ("trust-krylov", "tf-trust-exact"):
+        for method, expected_substr in (
+            ("trust-krylov", "dense-Hessian methods"),
+            ("tf-trust-exact", "unavailable for this model"),
+        ):
             opts = make_options(minimizerMethod=method, gnWarmStart=True)
             f = fitter.make_fitter(indata, pm, opts, do_blinding=False)
             f.set_nobs(indata.data_obs)
-            f.minimize()
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                f.minimize()
+                # Second minimize() must not repeat the unsupported warning
+                f.x.assign(f.x.numpy() + 0.05)
+                f.minimize()
+            warnings = [
+                r.getMessage()
+                for r in caplog.records
+                if r.levelno == logging.WARNING and expected_substr in r.getMessage()
+            ]
+            assert len(warnings) == 1, warnings
+            assert not any(
+                "starting Gauss-Newton warm start" in r.getMessage()
+                for r in caplog.records
+            )
             _, g = f.loss_val_grad()
             assert float(np.linalg.norm(g.numpy())) < 1e-5
 
@@ -219,14 +251,61 @@ def test_gn_warm_start_cli_parsing_and_validation():
         fname = make_test_tensor(tmpdir)
         indata = inputdata.FitInputData(fname)
         pm = load_model("Mu", indata)
-        with pytest.raises(ValueError, match="gnWarmStartGtol"):
-            fitter.make_fitter(
-                indata, pm, make_options(gnWarmStartGtol=-1.0), do_blinding=False
-            )
+        for bad_gtol in (-1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="gnWarmStartGtol"):
+                fitter.make_fitter(
+                    indata,
+                    pm,
+                    make_options(gnWarmStartGtol=bad_gtol),
+                    do_blinding=False,
+                )
         with pytest.raises(ValueError, match="gnWarmStartMaxiter"):
             fitter.make_fitter(
                 indata, pm, make_options(gnWarmStartMaxiter=0), do_blinding=False
             )
+
+
+def test_gn_warm_start_unevaluable_start_raises_no_accepted_step_error():
+    """An exception during Stage-1 start evaluation must fall through to Stage 2
+    so minimize() raises NoAcceptedStepError (for scans / significance) rather
+    than leaking a raw TF error."""
+    from rabbit.callbacks import NoAcceptedStepError
+    from rabbit.regularization.regularizer import Regularizer
+
+    class _UpperBoundAssertReg(Regularizer):
+        needs_observables = False
+
+        def compute_nll_penalty(self, params, observables):
+            with tf.control_dependencies(
+                [tf.debugging.assert_less_equal(params[0], tf.cast(0.5, params.dtype))]
+            ):
+                return tf.cast(0.0, params.dtype)
+
+        def compute_nll_penalty_hessian(self, params, n_out=None):
+            n = int(params.shape[0]) if n_out is None else int(n_out)
+            return tf.zeros((n, n), dtype=params.dtype)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = make_test_tensor(tmpdir)
+        indata = inputdata.FitInputData(fname)
+        pm = load_model("Ones", indata)
+
+        for gn in (False, True):
+            opts = make_options(
+                minimizerMethod="trust-exact",
+                jitCompile="off",
+                gnWarmStart=gn,
+                gnWarmStartGtol=0.1,
+            )
+            f = fitter.make_fitter(indata, pm, opts, do_blinding=False)
+            f.regularizers = [_UpperBoundAssertReg(None, indata.dtype)]
+            f.set_nobs(indata.data_obs)
+            f.defaultassign()
+            x_bad = f.x.numpy()
+            x_bad[0] = 1.0
+            f.x.assign(x_bad)
+            with pytest.raises(NoAcceptedStepError):
+                f.minimize()
 
 
 def test_tau_change_invalidates_cached_fit_hess_and_sharded_noprofile_matches():
