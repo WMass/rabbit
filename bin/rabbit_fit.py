@@ -1703,11 +1703,19 @@ def main():
     ifitter.tau.assign(args.regularizationStrength)
     regularizers = []
     for margs in args.regularization:
-        # 'key=value' tokens configure the regularizer; the rest name a mapping.
-        # A penalty on the parameters rather than on a mapping output takes no
-        # mapping at all, so the mapping tokens are optional.
-        kwargs = dict(t.split("=", 1) for t in margs[1:] if "=" in t)
-        tokens = [t for t in margs[1:] if "=" not in t]
+        # 'key=value' tokens matching a regularizer __init__ keyword configure
+        # the regularizer; remaining tokens name an optional mapping. A penalty
+        # on parameters alone (e.g. InSituEfficiencyBound) takes no mapping.
+        opt_names = rh.regularizer_option_names(margs[0])
+        kwargs = {}
+        tokens = []
+        for t in margs[1:]:
+            if "=" in t:
+                k, v = t.split("=", 1)
+                if opt_names is None or k in opt_names:
+                    kwargs[k] = v
+                    continue
+            tokens.append(t)
         mapping = mh.load_mapping(tokens[0], indata, *tokens[1:]) if tokens else None
         regularizer = rh.load_regularizer(
             margs[0], mapping, dtype=indata.dtype, indata=indata, **kwargs

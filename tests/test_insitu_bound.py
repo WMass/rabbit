@@ -513,3 +513,101 @@ def test_load_regularizer_preserves_legacy_two_arg_subclasses(monkeypatch):
     reg = rh.load_regularizer("LegacyCustomReg", None, dtype=tf.float64, indata="dummy")
     assert isinstance(reg, _LegacyCustomReg)
     assert reg.dtype == tf.float64
+    assert rh.regularizer_option_names("LegacyCustomReg") == set()
+
+
+def test_bundle_and_option_validation():
+    """Malformed aux bundles and unknown smoothKind values raise ValueError."""
+    import pytest
+
+    def _base():
+        return {
+            "effmc": np.array([0.8, 0.9]),
+            "basis": np.array([[1.0, 0.0], [0.0, 1.0]]),
+            "coeff_index": np.array([[0, 1], [0, 1]]),
+            "labels": ["c0", "c1"],
+            "coeff_scale": np.array([1.0]),
+        }
+
+    bad_bundles = [
+        # Missing labels
+        {k: v for k, v in _base().items() if k != "labels"},
+        # Empty labels
+        {**_base(), "labels": []},
+        # effmc == 1
+        {**_base(), "effmc": np.array([0.8, 1.0])},
+        # effmc < 0
+        {**_base(), "effmc": np.array([-0.1, 0.9])},
+        # effmc 2D
+        {**_base(), "effmc": np.array([[0.8, 0.9]])},
+        # effmc length mismatch
+        {**_base(), "effmc": np.array([0.8])},
+        # basis narrower than coeff_index
+        {**_base(), "basis": np.array([[1.0], [1.0]])},
+        # negative coeff_index
+        {**_base(), "coeff_index": np.array([[-1, 1], [0, 1]])},
+        # out-of-range coeff_index
+        {**_base(), "coeff_index": np.array([[0, 2], [0, 1]])},
+        # wrong offset shape
+        {**_base(), "offset": np.array([0.0, 0.0, 0.0])},
+    ]
+    for bundle in bad_bundles:
+        indata = SimpleNamespace(auxiliary={AUX_NAME: bundle})
+        with pytest.raises(ValueError):
+            InSituEfficiencyBound(None, tf.float64, indata=indata)
+
+    good = SimpleNamespace(auxiliary={AUX_NAME: _base()})
+    for kw in (
+        {"smoothKind": "Softplus"},
+        {"smoothKind": "unknown"},
+        {"failWidth": 0.0},
+        {"passWidth": -0.1},
+        {"smooth": -1.0},
+    ):
+        with pytest.raises(ValueError):
+            InSituEfficiencyBound(None, tf.float64, indata=good, **kw)
+
+
+def test_zero_weight_shared_padding_index_stays_grouped():
+    """Zero-weighted padding referencing a shared index (e.g. 0) must be ignored
+    when grouping so disjoint blocks stay on the compact grouped path."""
+    rng = np.random.default_rng(101)
+    n_groups = 8
+    labels = []
+    effmc, basis, cidx = [], [], []
+    for g in range(n_groups):
+        c0, c1 = 2 * g, 2 * g + 1
+        labels.extend([f"g{g}_0", f"g{g}_1"])
+        for _ in range(4):
+            effmc.append(float(rng.uniform(0.7, 0.95)))
+            # Pad columns 2 and 3 with shared index 0 and exact zero basis weight
+            cidx.append([c0, c1, 0, 0])
+            basis.append(
+                [float(rng.uniform(-0.5, 0.5)), float(rng.uniform(-0.5, 0.5)), 0.0, 0.0]
+            )
+    indata = SimpleNamespace(
+        auxiliary={
+            AUX_NAME: {
+                "effmc": np.asarray(effmc),
+                "basis": np.asarray(basis),
+                "coeff_index": np.asarray(cidx),
+                "labels": labels,
+                "coeff_scale": np.asarray([1.0]),
+            }
+        }
+    )
+    reg = InSituEfficiencyBound(None, tf.float64, indata=indata, smooth=0.5)
+    reg.set_expectations(None, None, parms=labels)
+    assert reg._grouped is not None
+    assert reg._grouped["G"] == n_groups
+    assert reg._grouped["max_k"] == 2
+    # Also check an all-zero-basis row does not crash grouping or Hessian
+    basis[0] = [0.0, 0.0, 0.0, 0.0]
+    indata.auxiliary[AUX_NAME]["basis"] = np.asarray(basis)
+    reg2 = InSituEfficiencyBound(None, tf.float64, indata=indata, smooth=0.5)
+    reg2.set_expectations(None, None, parms=labels)
+    assert reg2._grouped is not None
+    th = tf.constant(rng.normal(0.0, 1.5, size=len(labels)), dtype=tf.float64)
+    val = float(reg2.compute_nll_penalty(th, None))
+    H = reg2.compute_nll_penalty_hessian(th).numpy()
+    assert np.isfinite(val) and np.all(np.isfinite(H))

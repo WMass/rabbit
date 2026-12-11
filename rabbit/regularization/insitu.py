@@ -56,18 +56,25 @@ class InSituEfficiencyBound(Regularizer):
     with both margins scaling per cell -- the upper one with the headroom to 1,
     the lower one with eMC itself.
 
-    The penalty is exactly zero at SF = 1 for any f_min < 1 and p_min < 1 (in
-    particular at theta = 0 when the re-linearisation ``offset`` is zero),
-    since f_fail = f_pass = 1 there, so it never pulls a scale factor away
-    from 1. When a nonzero ``offset`` is loaded on later iterations, the bound
-    acts on the total scale factor ``SF = 1 + offset + coeff_scale * P(theta)``.
+    For the sharp (``smooth == 0``) and rational (``smoothKind="rational"``)
+    hinges, the penalty is exactly zero at SF = 1 for any f_min < 1 and
+    p_min < 1 (in particular at theta = 0 when the re-linearisation ``offset``
+    is zero), since f_fail = f_pass = 1 there, so it never pulls a scale factor
+    away from 1. The alternative ``smoothKind="softplus"`` has a nonzero tail
+    ``(smooth * ln 2)^2`` at the kink that leaks slightly inside the bound and
+    gives a small nonzero gradient at SF = 1. When a nonzero ``offset`` is
+    loaded on later iterations, the bound acts on the total scale factor
+    ``SF = 1 + offset + coeff_scale * P(theta)``.
 
     A squared hinge rather than a log barrier, deliberately. A barrier's
     curvature diverges at the boundary, which would wreck the conditioning that
-    the trust-region solver depends on; the hinge is exactly zero below ``u0``
-    (no bias at all where the data constrain the SFs) and has bounded curvature
-    above it. It discourages rather than forbids leaving the region -- the
-    histmaker caps the linearisation point as a backstop.
+    the trust-region solver depends on; the sharp and rational hinges are
+    exactly zero inside the bound (no bias at all where the data constrain the
+    SFs) and have bounded curvature outside it. It discourages rather than
+    forbids leaving the region -- the histmaker caps the linearisation point as
+    a backstop. Like all regularizers, the penalty is multiplied by
+    ``exp(2 * tau)`` from ``--regularizationStrength`` (so combining it with
+    SVD at nonzero ``tau`` or ``--lCurveScan`` rescales this bound too).
 
     Each cell's ``u`` depends only on the coefficients of its own
     (step, eta, charge) block, so the penalty's Hessian contribution is block
@@ -117,42 +124,112 @@ class InSituEfficiencyBound(Regularizer):
         self.pass_width = float(passWidth)
         self.smooth = float(smooth)
         self.smooth_kind = str(smoothKind)
+        if not np.isfinite(self.fail_width) or self.fail_width <= 0.0:
+            raise ValueError(f"{AUX_NAME}: failWidth must be positive, got {failWidth}")
+        if not np.isfinite(self.pass_width) or self.pass_width <= 0.0:
+            raise ValueError(f"{AUX_NAME}: passWidth must be positive, got {passWidth}")
+        if not np.isfinite(self.smooth) or self.smooth < 0.0:
+            raise ValueError(f"{AUX_NAME}: smooth must be >= 0, got {smooth}")
+        if self.smooth_kind not in ("rational", "softplus"):
+            raise ValueError(
+                f"{AUX_NAME}: unknown smoothKind {smoothKind!r}; "
+                "expected 'rational' or 'softplus'"
+            )
+
+        required = ("effmc", "basis", "coeff_index", "labels")
+        missing_keys = [k for k in required if k not in bundle]
+        if missing_keys:
+            raise ValueError(
+                f"{AUX_NAME}: auxiliary bundle is missing required key(s) {missing_keys}"
+            )
 
         # (n_cells,) MC efficiency, (n_cells, k) basis values and the labels of
         # the coefficients they multiply. k is the widest block (idip uses only
         # the pt coefficients and is zero padded).
         effmc = np.asarray(bundle["effmc"], dtype=np.float64)
+        if effmc.ndim != 1:
+            raise ValueError(
+                f"{AUX_NAME}: effmc must be 1-dimensional, got shape {effmc.shape}"
+            )
+        if not np.all(np.isfinite(effmc)) or np.any((effmc < 0.0) | (effmc >= 1.0)):
+            raise ValueError(
+                f"{AUX_NAME}: effmc entries must be finite and satisfy 0 <= effmc < 1"
+            )
+        n_cells = effmc.shape[0]
         self.effmc = tf.constant(effmc, dtype=dtype)
         # 1 - eMC, the denominator of the fail factor. The bundle clamps eMC to
         # effMC_max < 1, so this is bounded away from zero.
         self.headroom = tf.constant(1.0 - effmc, dtype=dtype)
         self.basis = np.asarray(bundle["basis"], dtype=np.float64)
         self.coeff_index = np.asarray(bundle["coeff_index"], dtype=np.int64)
+        if self.basis.ndim != 2 or self.coeff_index.ndim != 2:
+            raise ValueError(
+                f"{AUX_NAME}: basis and coeff_index must be 2-dimensional, "
+                f"got {self.basis.shape} and {self.coeff_index.shape}"
+            )
+        if self.basis.shape != self.coeff_index.shape:
+            raise ValueError(
+                f"{AUX_NAME}: basis shape {self.basis.shape} does not match "
+                f"coeff_index shape {self.coeff_index.shape}"
+            )
+        if self.basis.shape[0] != n_cells:
+            raise ValueError(
+                f"{AUX_NAME}: effmc length {n_cells} does not match "
+                f"basis cell count {self.basis.shape[0]}"
+            )
+        if not np.all(np.isfinite(self.basis)):
+            raise ValueError(f"{AUX_NAME}: basis contains non-finite values")
         # fit nuisance -> polynomial coefficient. The histmaker folds the
         # variation step into the stored response, so the two differ by it;
         # taking the nuisance for the coefficient evaluates the polynomial
         # orders of magnitude too large and the penalty swamps the likelihood.
-        self.coeff_scale = float(
-            np.asarray(bundle.get("coeff_scale", [1.0])).ravel()[0]
-        )
+        if "coeff_scale" not in bundle:
+            logger.warning(
+                f"{AUX_NAME}: bundle has no 'coeff_scale'; defaulting to 1.0 "
+                "(check that the scale factor nuisance step matches)"
+            )
+            self.coeff_scale = 1.0
+        else:
+            cs = np.asarray(bundle["coeff_scale"], dtype=np.float64).ravel()
+            if cs.size != 1 or not np.isfinite(cs[0]):
+                raise ValueError(
+                    f"{AUX_NAME}: coeff_scale must be a finite scalar, got {bundle['coeff_scale']!r}"
+                )
+            self.coeff_scale = float(cs[0])
         # P(theta_central) per cell: the scale factor the histmaker already
         # applied when it re-linearised. Zero on iteration 0, and absent from
         # bundles written before it existed, so default to zero. Without it the
         # bound is imposed on 1 + delta*P(n) rather than on the total scale
         # factor, i.e. at the wrong point on every iteration after the first.
         offset = bundle.get("offset")
-        self.offset = (
-            tf.constant(np.asarray(offset, dtype=np.float64), dtype=dtype)
-            if offset is not None
-            else tf.constant(0.0, dtype=dtype)
-        )
+        if offset is not None:
+            offset_arr = np.asarray(offset, dtype=np.float64)
+            if not np.all(np.isfinite(offset_arr)):
+                raise ValueError(f"{AUX_NAME}: offset contains non-finite values")
+            if offset_arr.ndim == 0:
+                pass
+            elif offset_arr.shape == (1,):
+                offset_arr = offset_arr.reshape(())
+            elif offset_arr.shape != (n_cells,):
+                raise ValueError(
+                    f"{AUX_NAME}: offset must be a scalar or shape ({n_cells},), "
+                    f"got {offset_arr.shape}"
+                )
+            self.offset = tf.constant(offset_arr, dtype=dtype)
+        else:
+            self.offset = tf.constant(0.0, dtype=dtype)
         self.labels = [
             x.decode() if isinstance(x, bytes) else str(x) for x in bundle["labels"]
         ]
-        if self.coeff_index.max() >= len(self.labels):
+        if len(self.labels) == 0:
+            raise ValueError(f"{AUX_NAME}: labels must be non-empty")
+        if self.coeff_index.size > 0 and (
+            int(self.coeff_index.min()) < 0
+            or int(self.coeff_index.max()) >= len(self.labels)
+        ):
             raise ValueError(
-                f"{AUX_NAME}: coeff_index references coefficient "
-                f"{self.coeff_index.max()} but only {len(self.labels)} labels"
+                f"{AUX_NAME}: coeff_index entries must lie in [0, {len(self.labels)}), "
+                f"got range [{int(self.coeff_index.min())}, {int(self.coeff_index.max())}]"
             )
         self.param_index = None
         self.basis_tf = None
@@ -203,12 +280,17 @@ class InSituEfficiencyBound(Regularizer):
         # overlapping layouts.
         groups = {}
         for c_idx in range(n_cells):
-            # Sum duplicate coefficient indices within the row (e.g. idip padding)
+            # Sum duplicate coefficient indices within the row and skip exact-zero
+            # basis entries (e.g. idip padding) so zero-weighted padding indices
+            # cannot create spurious cross-block coupling or force dense fallback.
             acc = {}
             for col, val in zip(ci_remapped[c_idx], self.basis[c_idx]):
+                v = float(val)
+                if v == 0.0:
+                    continue
                 col_i = int(col)
-                acc[col_i] = acc.get(col_i, 0.0) + float(val)
-            key = tuple(sorted(acc.keys()))
+                acc[col_i] = acc.get(col_i, 0.0) + v
+            key = tuple(sorted(j for j, v in acc.items() if v != 0.0))
             groups.setdefault(key, []).append((c_idx, [acc[j] for j in key]))
 
         G = len(groups)
@@ -291,10 +373,14 @@ class InSituEfficiencyBound(Regularizer):
             np.add.at(design, (rows, ci_remapped.ravel()), self.basis.ravel())
             self.design = tf.constant(design, dtype=self.dtype)
             self._grouped = None
-            logger.debug(
+            msg = (
                 f"in-situ bound: dense design {design.shape} "
                 f"({design.nbytes / 1024**3:.2f} GiB, contiguous={is_contig})"
             )
+            if design.nbytes > 100 * 1024**2:
+                logger.warning(msg)
+            else:
+                logger.debug(msg)
         self.basis_tf = None
 
     def _hinge(self, x):
@@ -452,8 +538,9 @@ class InSituEfficiencyBound(Regularizer):
     def compute_nll_penalty_hessian(self, params, n_out=None):
         """Exact analytical Hessian of ``compute_nll_penalty(params)`` w.r.t. ``params[:n_out]``.
 
-        Does not include the outer ``exp(2 * tau)`` scale factor, matching
-        ``compute_nll_penalty``.
+        Expects the physical parameter vector (``fitter.get_x()``). Does not
+        include the outer ``exp(2 * tau)`` scale factor and does not mask frozen
+        parameter rows or columns; callers must apply both.
         """
         if self._grouped is None and self.design is None:
             raise RuntimeError(
