@@ -938,9 +938,12 @@ def common_parser():
         action="append",
         default=[],
         help="""
-        apply regularization on the output "nout" of a mapping by including a penalty term P(nout) in the -log(L) of the minimization.
-        As argument, specify the regulaization defined in rabbit/regularization/, followed by a mapping using the same syntax as discussed above. 
-        e.g. '-r SVD Select ch0_masked' to apply SVD regularization on the channel 'ch0_masked' or '-r SVD Project ch0 pt' for the 1D projection to pt.
+        apply regularization by including a penalty term exp(2*tau) * P in the -log(L) of the minimization,
+        where tau is set by --regularizationStrength. Specify the regularizer defined in rabbit/regularization/,
+        optionally followed by a mapping (using the same syntax as -m) and/or key=value regularizer options.
+        Parameter-only regularizers (such as InSituEfficiencyBound) take no mapping, e.g.
+        '-r InSituEfficiencyBound failFloor=0.05 smooth=0.5'. Mapping regularizers take a mapping, e.g.
+        '-r SVD Select ch0_masked' or '-r SVD Project ch0 pt'.
         Custom regularization can be specified with the full path e.g. '-r custom_regularization.MyCustomRegularization Project ch0 pt'.
         """,
     )
