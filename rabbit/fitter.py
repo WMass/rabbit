@@ -21,6 +21,7 @@ from rabbit.callbacks import (
     NoAcceptedStepError,
     merge_callbacks,
 )
+from rabbit.chi2 import chi2_pseudo_inverse, covariance_outside_scores
 from rabbit.common import match_regexp_params
 from rabbit.constraints import postfit as constraints_postfit
 from rabbit.constraints import scipy_adapter
@@ -169,6 +170,7 @@ class Fitter:
         self, indata, param_model, options, globalImpactsFromJVP=True, do_blinding=False
     ):
         self.indata = indata
+        self._score_basis_cache = {}
 
         self.earlyStopping = options.earlyStopping
         self.stallRelTol = getattr(options, "stallRelTol", 0.0)
@@ -4887,34 +4889,324 @@ class Fitter:
         res_cov = pred_cov + data_cov
         return residuals, res_cov
 
-    def _chi2(self, res, res_cov, ndf_reduction=0, pseudo_inverse=False):
-        res = tf.reshape(res, (-1, 1))
-        ndf = tf.size(res) - ndf_reduction
+    @tf.function
+    def _residual_terms(self, fun, fun_data=None, profile=False):
+        """Residuals of a mapping and their covariance propagated through the
+        fit's covariance (postfit) or added up from the prediction's and the
+        data's (prefit)."""
+        if profile:
+            return self._residuals_profiled(fun)
+        return self._residuals(fun, fun_data)
 
-        if pseudo_inverse:
-            # the fallback is for an exactly singular covariance only: a
-            # non-finite one (e.g. NaN) still fails loudly, as the solve did
-            res_cov = tf.debugging.assert_all_finite(
-                res_cov, "chi2: the residual covariance is not finite"
+    def _fit_response_unsupported(self):
+        """Why the postfit residual covariance cannot be the fit response
+        (_fit_response_covariance), or None."""
+        if len(self.regularizers):
+            return "regularization"
+        if len(self.external_terms):
+            return "external likelihood terms"
+        if self.mcstat_debias_active or self._mcstat_terms_in_nll():
+            return "MC-stat de-biasing"
+        if self.postfit_faces is not None:
+            return "active constraint faces"
+        return None
+
+    def _nll_fixed_beta(self, beta):
+        """The data, constraint and bin-by-bin stat terms of the likelihood with
+        the bin-by-bin stat parameters at beta instead of profiled (beta None
+        without bin-by-bin stat): the terms whose inputs fluctuate."""
+        nexp, norm = self._compute_yields_noBBB(
+            full=False, compute_norm=self.bbstat.needs_per_proc_norm()
+        )
+        l = self._compute_lc()
+        if self.bbstat.enabled:
+            nexp, _, beta = self.bbstat.profile_and_apply(
+                nexp,
+                norm,
+                self.nobs,
+                self.varnobs,
+                self.lognobs,
+                profile=False,
+                full=False,
+                fixed_beta=beta,
             )
-        if ndf_reduction > 0 or pseudo_inverse:
-            # covariance matrix is in general non invertible with ndf < n
-            # compute chi2 using pseudo inverse
-            chi_square_value = tf.transpose(res) @ tf.linalg.pinv(res_cov) @ res
-        else:
-            chi_square_value = tf.transpose(res) @ tf.linalg.solve(res_cov, res)
-
-        return tf.squeeze(chi_square_value), ndf
+            l = l + self._compute_lbeta(beta)
+        nexp = nexp[: self.indata.nbins]
+        if self.chisqFit or self.covarianceFit:
+            return self._compute_ln(nexp) + l
+        # the Poisson term without the guard of _compute_ln for empty bins,
+        # which keeps its value but zeroes its derivative with respect to the
+        # observation there
+        lognexp = tf.math.log(tf.where(nexp > 0.0, nexp, tf.ones_like(nexp)))
+        return tf.reduce_sum(nexp - self.nobs * lognexp) + l
 
     @tf.function
-    def chi2(
-        self, fun, fun_data=None, ndf_reduction=0, profile=False, pseudo_inverse=False
-    ):
-        if profile:
-            residuals, res_cov = self._residuals_profiled(fun)
+    def _fit_response_terms(self, fun, dense_beta=False):
+        """The derivatives _fit_response_covariance assembles, at the fit's
+        point, with the bin-by-bin stat parameters at their profiled values.
+
+        res: the postfit residuals of the mapping fun; res_n: their derivative
+        with respect to the observations at fixed parameters; score: the
+        likelihood gradient at this point for the stationarity check; score_x0, score_n:
+        the derivatives of the parameters' scores with respect to the constraint
+        centres and the observations; var_n: the variance of the observations
+        (the prediction for a Poisson likelihood, the chi2 variances).
+        With bin-by-bin stat, score_beta_n: the derivative of the score of each
+        bin-by-bin stat parameter with respect to the observation of its bin (all
+        observations: [.., nbins], for dense_beta), and curv_beta: the curvature
+        of its constraint.
+        """
+        nexp, _, beta = self._compute_yields_with_beta(
+            profile=True, compute_norm=False, full=False
+        )
+        with tf.GradientTape() as t:
+            t.watch(self.nobs)
+            observed = tf.reshape(fun(None, self.nobs), [-1])
+        res = tf.reshape(fun(self.x, nexp), [-1]) - observed
+        terms = {
+            "res": res,
+            "res_n": -tf.reshape(
+                t.jacobian(observed, self.nobs), [-1, self.nobs.shape[0]]
+            ),
+            "var_n": self.varnobs if self.varnobs is not None else nexp,
+        }
+        if beta is not None:
+            beta = tf.stop_gradient(beta)
+
+        with tf.GradientTape() as t2:
+            t2.watch([self.x0, self.nobs])
+            with tf.GradientTape() as t1:
+                val = self._nll_fixed_beta(beta)
+            score = t1.gradient(val, self.x)
+        terms["score"] = score
+        terms["score_x0"], terms["score_n"] = t2.jacobian(
+            score, [self.x0, self.nobs], unconnected_gradients="zero"
+        )
+        if not self.param_model.allowNegativeParam and self.param_model.npoi > 0:
+            terms["poi_x"] = self.blinding.apply_poi(self.x[: self.param_model.npoi])
+
+        if beta is not None:
+            dense_beta = dense_beta or self.covarianceFit
+            if dense_beta:
+                with tf.GradientTape() as t2:
+                    t2.watch([self.nobs, beta])
+                    with tf.GradientTape() as t1:
+                        t1.watch(beta)
+                        val = self._nll_fixed_beta(beta)
+                    score_beta = t1.gradient(val, beta)
+                score_beta_n = t2.jacobian(score_beta, self.nobs)
+                terms["score_beta"] = score_beta
+            else:
+                # the score of a bin's parameters depends on that bin's
+                # observation only: one forward pass gives each derivative
+                with tf.autodiff.ForwardAccumulator(
+                    self.nobs, tf.ones_like(self.nobs)
+                ) as acc:
+                    with tf.GradientTape() as t1:
+                        t1.watch(beta)
+                        val = self._nll_fixed_beta(beta)
+                    score_beta = t1.gradient(val, beta)
+                score_beta_n = acc.jvp(score_beta)
+            if self.bbstat.binByBinStatType == "gamma":
+                # With beta0 = 0 the constraint is linear in beta. A positive
+                # one-sided score at beta = 0 pins it to the lower bound under
+                # small data fluctuations, so it contributes no fitted direction.
+                pinned = (self.bbstat.beta0 == 0) & (beta == 0) & (score_beta > 0)
+                if dense_beta:
+                    pinned = pinned[..., None]
+                score_beta_n = tf.where(
+                    pinned, tf.zeros_like(score_beta_n), score_beta_n
+                )
+            terms["score_beta_n"] = score_beta_n
+            with tf.GradientTape() as t2:
+                t2.watch(beta)
+                with tf.GradientTape() as t1:
+                    t1.watch(beta)
+                    lbeta = self._compute_lbeta(beta)
+                dlbeta = t1.gradient(lbeta, beta)
+            # the constraint is a sum over the parameters: its Hessian is diagonal
+            terms["curv_beta"] = t2.gradient(dlbeta, beta)
+        return terms
+
+    def _fit_response_covariance(self, terms, dense_beta=False):
+        """Postfit residuals and their covariance from the fit's response to
+        its fluctuating inputs, in the linear approximation.
+
+        The inputs are the observations n, the constraint centres x0 and the
+        bin-by-bin stat centres beta0, whitened with the variances the
+        likelihood assigns them: the prediction for a Poisson likelihood (or
+        the chi2 variances, the data covariance), 1/cw, and the inverse
+        curvature of the bin-by-bin stat constraint. In these coordinates the
+        residuals' derivative at fixed parameters is B, and the scores of the
+        fitted parameters -- the floating ones and the bin-by-bin stat ones --
+        span a subspace; at the minimum the fit absorbs exactly that subspace,
+        so the residual covariance is B (1 - P) B^T with P its projector
+        (covariance_outside_scores). It is the propagated one in the linear,
+        Gaussian limit; unlike a propagation through the observed covariance,
+        it keeps the directions an unconstrained parameter absorbs exactly
+        without variance, so that the ndf of the chi2 (the rank) is the number
+        of bins less the free directions the mapping resolves: for a mapping
+        of all bins the saturated ndf, nbins - nfreeparms. For such a mapping
+        and a Poisson likelihood without constrained parameters and bin-by-bin
+        stat the chi2 is Pearson's, sum (n - mu)^2 / mu. The prediction, not the
+        observation, is the Poisson variance: it is the one the likelihood's
+        curvature corresponds to, and it does not vanish in empty bins.
+
+        The bin-by-bin stat parameters are fitted parameters too, constrained
+        by beta0. A bin's parameters only see that bin's observation, so they
+        are projected out per bin in closed form: the observation keeps the
+        weight 1 / (1 + q) with q = var(n) sum_beta (d2L / dbeta dn)^2 /
+        (d2L / dbeta2)_constraint, the share of the bin's information not taken
+        by them (q infinite for an interior beta with zero constraint curvature).
+        A beta pinned to its lower bound contributes zero to q.
+        With a data covariance they see all observations, and are projected out
+        with the parameters (dense_beta). The projection requires a stationary
+        point of this likelihood, including when parameters were loaded from
+        another fit. The score in the Fisher metric checks this condition.
+        """
+        t = {k: np.asarray(v) for k, v in terms.items()}
+        res, res_n = t["res"], t["res_n"]
+        fl = np.asarray(self.floating_indices)
+        var_x0 = self.var_x0.numpy()
+        cons = var_x0 > 0
+        k_x0 = t["score_x0"][fl][:, cons] * np.sqrt(var_x0[cons])
+        k_n = t["score_n"][fl]
+        nbins = self.indata.nbins
+        dense_beta = dense_beta or self.covarianceFit
+
+        if self.covarianceFit:
+            from scipy.linalg import solve_triangular
+
+            # whiten with L L^T = C = W^-1: A L = (R^-1 A^T)^T for W = R R^T
+            chol = np.linalg.cholesky(self.data_cov_inv.numpy())
+
+            def white(a):
+                return solve_triangular(chol, a.T, lower=True).T
+
         else:
-            residuals, res_cov = self._residuals(fun, fun_data)
-        return self._chi2(residuals, res_cov, ndf_reduction, pseudo_inverse)
+            # observations without variance (e.g. no prediction) are not inputs
+            sd = np.sqrt(np.maximum(t["var_n"], 0.0))
+
+            def white(a):
+                return a * sd
+
+        white_res_n = white(res_n)
+        # Keep the variance before either the per-bin or dense projection.
+        reference_variance = np.einsum("ij,ij->i", white_res_n, white_res_n)
+        blocks_b = [np.zeros((res.size, k_x0.shape[1])), white_res_n]
+        blocks_k = [k_x0, white(k_n)]
+        score = t["score"][fl]
+        scores_beta = None
+        if self.bbstat.enabled:
+            kb = t["score_beta_n"]
+            curv = t["curv_beta"]
+            if dense_beta:
+                # [nbeta, nbins]: the parameters of the masked channels and the
+                # masked entries do not see any observation
+                kb = kb.reshape(-1, kb.shape[-1])
+                curv = curv.reshape(-1)
+                seen = np.any(kb != 0, axis=1)
+                kb, curv = kb[seen], curv[seen]
+                score = np.concatenate([score, t["score_beta"].reshape(-1)[seen]])
+                scores_beta = np.concatenate(
+                    [
+                        np.zeros((kb.shape[0], k_x0.shape[1])),
+                        white(kb),
+                        np.diag(np.sqrt(np.maximum(curv, 0.0))),
+                    ],
+                    axis=1,
+                )
+                blocks_b.append(np.zeros((res.size, kb.shape[0])))
+                blocks_k.append(np.zeros((k_x0.shape[0], kb.shape[0])))
+            else:
+                kb2 = np.square(
+                    kb[:nbins] * sd.reshape((nbins,) + (1,) * (kb.ndim - 1))
+                )
+                curv = curv[:nbins]
+                ratio = np.where(
+                    (kb2 > 0) & (curv > 0), kb2 / np.where(curv > 0, curv, 1.0), 0.0
+                )
+                free = (kb2 > 0) & ~(curv > 0)
+                if kb2.ndim > 1:
+                    ratio, free = ratio.sum(axis=-1), free.any(axis=-1)
+                share = np.where(free, 0.0, 1.0 / (1.0 + ratio))
+                blocks_b[1] = blocks_b[1] * np.sqrt(share)
+                blocks_k[1] = blocks_k[1] * np.sqrt(share)
+
+        b = np.concatenate(blocks_b, axis=1)
+        k = np.concatenate(blocks_k, axis=1)
+        # With allowNegativeParam=False (the default), a POI is stored as
+        # mu = x^2 >= 0. At a physical boundary minimum (mu -> 0 with positive
+        # one-sided score dL/dmu > 0), dmu/dx = 2x vanishes: under small data
+        # fluctuations the minimum stays pinned at mu = 0 and contributes no
+        # fitted direction, just like a gamma beta pinned at beta = 0 above.
+        # Normalizing the tiny row K_x = 2x K_mu would cancel 2x, project out
+        # an inactive direction, and turn the positive boundary slope dL/dmu
+        # into an O(1) sigma off-minimum error whenever the minimizer stops at
+        # x ~ 1e-15..1e-8 instead of exact zero.
+        if (
+            not self.param_model.allowNegativeParam
+            and self.param_model.npoi > 0
+            and "poi_x" in t
+        ):
+            poi_x = t["poi_x"]
+            tol = 0.01
+            for pos, idx in enumerate(fl):
+                if idx >= self.param_model.npoi:
+                    break
+                x_eff = float(poi_x[idx])
+                norm_k = float(np.linalg.norm(k[pos]))
+                if norm_k <= 0.0 or x_eff == 0.0:
+                    continue
+                # Using K_x = 2 x K_mu and g_x = 2 x g_mu:
+                #   d_boundary = mu * ||K_mu|| = 0.5 * |x| * ||K_x||
+                #   s_poi      = g_mu / ||K_mu|| = sign(x) * g_x / ||K_x||
+                #   2 * DeltaL = 2 * mu * g_mu = x * g_x
+                d_boundary = 0.5 * abs(x_eff) * norm_k
+                x_score = x_eff * float(score[pos])
+                s_poi = x_score / (abs(x_eff) * norm_k)
+                if s_poi > d_boundary and d_boundary <= tol and x_score <= tol * tol:
+                    k[pos] = 0.0
+                    score[pos] = 0.0
+        if scores_beta is not None:
+            k = np.concatenate([k, scores_beta], axis=0)
+        cov = covariance_outside_scores(b, k, score, cache=self._score_basis_cache)
+        return res, cov, reference_variance
+
+    def residuals(self, fun, fun_data=None, profile=False):
+        """Residuals (prediction - data) of a mapping and their covariance.
+
+        Postfit (profile), the covariance is the fit's response to its inputs
+        (_fit_response_covariance). Where that response is not a projection --
+        regularization or external likelihood terms (curvature without a
+        fluctuating input), the MC-stat de-biased estimator (whose minimum is
+        not one of the ordinary likelihood) and active constraint faces (a
+        restricted response) -- it is propagated through the fit's covariance,
+        whose rank then also counts the directions the fit absorbs.
+        """
+        res, cov, _ = self._residuals_with_reference(fun, fun_data, profile)
+        return res, cov
+
+    def _residuals_with_reference(self, fun, fun_data, profile):
+        if profile:
+            reason = self._fit_response_unsupported()
+            if reason is None:
+                return self._fit_response_covariance(self._fit_response_terms(fun))
+            logger.info(
+                f"Postfit residual covariance propagated through the fit "
+                f"covariance ({reason}): the ndf of the chi2 counts the "
+                "directions the fit absorbs as well."
+            )
+        res, cov = self._residual_terms(fun, fun_data, profile)
+        return res.numpy(), cov.numpy(), None
+
+    def chi2(self, fun, fun_data=None, ndf_reduction=0, profile=False):
+        """chi2 of the residuals of a mapping and its ndf, the rank of their
+        covariance (see chi2_pseudo_inverse and residuals)."""
+        res, cov, reference = self._residuals_with_reference(fun, fun_data, profile)
+        return chi2_pseudo_inverse(
+            res, cov, ndf_reduction, reference_variance=reference
+        )
 
     def expected_events(
         self,
@@ -4974,16 +5266,14 @@ class Fitter:
             )
 
         if compute_chi2:
-            chi2_args = (mapping.compute_flat, mapping._get_data, mapping.ndf_reduction)
-            try:
-                chi2val, ndf = self.chi2(*chi2_args, profile=profile)
-            except tf.errors.InvalidArgumentError:
-                # The residual covariance is exactly singular when the mapped bins obey
-                # an exact linear relation (e.g. two projections of one channel), and
-                # the solve can then fail depending on rounding: use the pseudo inverse.
-                chi2val, ndf = self.chi2(
-                    *chi2_args, profile=profile, pseudo_inverse=True
-                )
+            # an exactly singular residual covariance (mapped bins obeying an exact
+            # linear relation) is handled by the rank-revealing chi2 itself
+            chi2val, ndf = self.chi2(
+                mapping.compute_flat,
+                mapping._get_data,
+                mapping.ndf_reduction,
+                profile=profile,
+            )
             aux.append(chi2val)
             aux.append(ndf)
         else:

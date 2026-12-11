@@ -181,6 +181,16 @@ Selections can be
 - `None:None` for which `None` is returned, indicating no selection
 Multiple selection per axis can be specified, e.g. `x:slice(2,8),x:sum`.
 
+The mapping χ² counts the rank of the residual covariance as its number of
+degrees of freedom. For custom mappings, `ndf_reduction` now serves as a
+diagnostic cross-check. An exact identity reduces the rank automatically,
+so the declaration no longer subtracts degrees of freedom.
+
+The postfit projection assumes the parameters minimize the likelihood for the
+current data. This matters when using `--noFit` or `--externalPostfit`. If the
+likelihood gradient exceeds 0.01 standard deviations in the Fisher metric,
+rabbit asks you to refit or use `--noChi2` to skip the mapping χ².
+
 Custom mappings can be defined.
 They can be specified with the full path to the custom mapping e.g. `-m custom_mapping.MyCustomMapping`. 
 The path must be accessible from your `$PYTHONPATH` variable and an `__init__.py` file must be in the directory.
