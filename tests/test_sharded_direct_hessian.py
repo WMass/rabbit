@@ -2,6 +2,7 @@
 on-device Preconditioner Hessian transforms, and blinded sharded startup.
 """
 
+import os
 import tempfile
 
 import hist
@@ -383,8 +384,191 @@ def test_regularizer_direct_hessian_signature_gate():
         def compute_nll_penalty_hessian(self, params, **kwargs):
             return tf.zeros((int(params.shape[0]), int(params.shape[0])))
 
+    class _PositionalOnlyNOutReg(Regularizer):
+        needs_observables = False
+
+        def compute_nll_penalty_hessian(self, params, n_out=None, /):
+            return tf.zeros((int(params.shape[0]), int(params.shape[0])))
+
     assert not _regularizer_supports_direct_hessian(_NoNOutReg(None, tf.float64))
+    assert not _regularizer_supports_direct_hessian(
+        _PositionalOnlyNOutReg(None, tf.float64)
+    )
     assert _regularizer_supports_direct_hessian(_KwargsReg(None, tf.float64))
     assert _regularizer_supports_direct_hessian(
         _QuadraticParamRegularizer(tf.float64, [0], [1.0])
+    )
+
+
+def test_column_span_preserves_fold_only_cancellation_curvature():
+    """A systematic whose fold variations cancel in the full template must not
+    be dropped by proc_col_span during k-fold Hessian contractions."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ax = hist.axis.Integer(0, 2, name="bin")
+        ax_f = hist.axis.Integer(0, 2, name="mcfold", flow=False)
+        tw = tensorwriter.TensorWriter(sparse=False, systematic_type="log_normal")
+        tw.add_channel([ax], "ch0")
+
+        def _fh(arr):
+            h = hist.Hist(ax, ax_f, storage=hist.storage.Weight())
+            h.values()[...] = arr
+            h.variances()[...] = arr * 0.1
+            return h
+
+        base = np.array([[50.0, 50.0], [50.0, 50.0]])
+        tw.add_data(np.array([190.0, 180.0]), "ch0")
+        tw.add_process(_fh(base), "ProcA", "ch0", fold_axis="mcfold")
+        tw.add_process(_fh(base), "ProcB", "ch0", fold_axis="mcfold")
+
+        # 65 ordinary systematics on ProcA + 34 on ProcB so ProcA takes the
+        # proc_col_span path (65 > max(64, 100 // 4) and span <= 0.85 * 100), plus 1
+        # fold-only cancelling systematic z at the very end of the syst axis.
+        for i in range(65):
+            tw.add_norm_systematic(f"a_s{i}", "ProcA", "ch0", 1.01)
+        for i in range(34):
+            tw.add_norm_systematic(f"b_s{i}", "ProcB", "ch0", 1.01)
+
+        # z moves fold yields 50/50 -> 60/40 (sum stays 100/100 in full template)
+        h_up = _fh(np.array([[60.0, 40.0], [60.0, 40.0]]))
+        h_dn = _fh(np.array([[40.0, 60.0], [40.0, 60.0]]))
+        tw.add_systematic(
+            [h_up, h_dn], "z", "ProcA", "ch0", symmetrize="average", fold_axis="mcfold"
+        )
+        fname = os.path.join(tmpdir, "fold_cancel.hdf5")
+        tw.write(outfolder=tmpdir, outfilename="fold_cancel.hdf5")
+
+        indata = inputdata.FitInputData(fname)
+        pm = load_model("Ones", indata)
+        opts = make_options(
+            mcStatDebias="kfold",
+            noBinByBinStat=True,
+            hvpBatch=64,
+        )
+        f = fitter.Fitter(indata, pm, opts, do_blinding=False)
+        f.set_nobs(indata.data_obs)
+        f.defaultassign()
+
+        dh = f._get_direct_hessian()
+        assert dh is not None
+        assert dh.proc_col_span[0] is not None
+        assert dh.proc_has_fold_diff[0]
+        H_dir = dh.hessian(profile=True).numpy()
+        H_ref = f.hessian_from_hvps(batch=64, profile=True)
+        np.testing.assert_allclose(H_dir, H_ref, rtol=1e-11, atol=1e-11)
+
+
+def test_sharded_defaultassign_resets_shard_beta_for_profile_false():
+    """defaultassign() must sync fitter-level bbstat beta/beta0 to shards so
+    sharded loss_val_grad_hess(profile=False) matches single-device after reset."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = _make_multichannel_abcd_tensor(tmpdir, symmetric=True)
+        indata1 = inputdata.FitInputData(fname, host_memory=False)
+        indata2 = inputdata.FitInputData(fname, host_memory=True)
+        pm1 = load_model("SmoothExtendedABCDIsoMT", indata1, "order:1", "Fake", "ch_w")
+        pm2 = load_model("SmoothExtendedABCDIsoMT", indata2, "order:1", "Fake", "ch_w")
+
+        f1 = fitter.make_fitter(
+            indata1,
+            pm1,
+            make_options(nDevices=1, binByBinStatType="gamma"),
+            do_blinding=False,
+        )
+        f2 = fitter.make_fitter(
+            indata2,
+            pm2,
+            make_options(nDevices=2, binByBinStatType="gamma"),
+            do_blinding=False,
+        )
+        f1.set_nobs(indata1.data_obs)
+        f2.set_nobs(indata2.data_obs)
+
+        # Move x away from nominal and profile beta on both fitters
+        rng = np.random.default_rng(13)
+        x_pert = f1.x.numpy() + rng.normal(0.0, 0.15, size=f1.x.shape)
+        f1.x.assign(x_pert)
+        f2.x.assign(x_pert)
+        f1._profile_beta()
+        f2._profile_beta()
+
+        # Reset both via defaultassign(); shard beta must also be reset
+        f1.defaultassign()
+        f2.defaultassign()
+        v1, g1, H1 = f1.loss_val_grad_hess(profile=False)
+        v2, g2, H2 = f2.loss_val_grad_hess(profile=False)
+        np.testing.assert_allclose(float(v2), float(v1), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(g2.numpy(), g1.numpy(), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(H2.numpy(), H1.numpy(), rtol=1e-11, atol=1e-11)
+
+
+def test_sharded_empty_shard_and_refused_meat_fisher():
+    """--nDevices > nbins (empty shard) computes exact Hessians, and sharded
+    hess_meat()/fisher_curvature_full() raise NotImplementedError rather than AttributeError.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ax = hist.axis.Integer(0, 2, name="bin")
+        tw = tensorwriter.TensorWriter(sparse=False)
+        tw.add_channel([ax], "ch0")
+        tw.add_data(np.array([50.0, 60.0]), "ch0")
+        tw.add_process(np.array([45.0, 55.0]), "Sig", "ch0")
+        tw.add_norm_systematic("sig_norm", "Sig", "ch0", 1.05)
+        fname = os.path.join(tmpdir, "twobin.hdf5")
+        tw.write(outfolder=tmpdir, outfilename="twobin.hdf5")
+
+        indata1 = inputdata.FitInputData(fname, host_memory=False)
+        indata3 = inputdata.FitInputData(fname, host_memory=True)
+        f1 = fitter.make_fitter(
+            indata1,
+            load_model("Ones", indata1),
+            make_options(nDevices=1),
+            do_blinding=False,
+        )
+        f3 = fitter.make_fitter(
+            indata3,
+            load_model("Ones", indata3),
+            make_options(nDevices=3),
+            do_blinding=False,
+        )
+        f1.set_nobs(indata1.data_obs)
+        f3.set_nobs(indata3.data_obs)
+        assert any(s.indata.nbins == 0 for s in f3.shards)
+
+        v1, g1, H1 = f1.loss_val_grad_hess(profile=True)
+        v3, g3, H3 = f3.loss_val_grad_hess(profile=True)
+        np.testing.assert_allclose(float(v3), float(v1), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(g3.numpy(), g1.numpy(), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(H3.numpy(), H1.numpy(), rtol=1e-12, atol=1e-12)
+
+        with pytest.raises(NotImplementedError):
+            f3.hess_meat()
+        with pytest.raises(NotImplementedError):
+            f3.fisher_curvature_full(H3)
+
+
+def test_tf_hess_transforms_handles_overlapping_expression_blocks():
+    """Duplicate --preconditionParams entries under --preconditionBlocks expressions
+    produce overlapping blocks; tf_hess_transforms must match numpy sequentially."""
+    rng = np.random.default_rng(77)
+    n = 6
+    A = rng.standard_normal((n, n))
+    H0 = A.T @ A + np.eye(n)
+    theta_ref = rng.standard_normal(n)
+    blocks = [
+        ("sig_norm_0", np.array([0])),
+        ("sig_norm_1", np.array([0])),
+        ("blk_overlap", np.array([0, 2, 3])),
+    ]
+    pc = precond.Preconditioner.from_hessian(H0, theta_ref, blocks, transform="ridge")
+    tf_gh = pc.tf_hess_transforms()
+    assert tf_gh is not None
+    g = rng.standard_normal(n)
+    B = rng.standard_normal((n, n))
+    H = 0.5 * (B + B.T)
+    g_tf, H_tf = tf_gh(tf.constant(g), tf.constant(H))
+    assert g_tf.shape == (n,)
+    assert H_tf.shape == (n, n)
+    np.testing.assert_allclose(
+        g_tf.numpy(), pc.grad_to_internal(g), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        H_tf.numpy(), pc.hess_to_internal(H), rtol=1e-12, atol=1e-12
     )

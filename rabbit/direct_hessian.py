@@ -46,9 +46,13 @@ def _regularizer_supports_direct_hessian(reg):
     if not callable(fn):
         return False
     params = inspect.signature(fn).parameters
-    return "n_out" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
+    p_nout = params.get("n_out")
+    if p_nout is not None and p_nout.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _add_regularizer_hessians(fitter, H, n_out):
@@ -281,8 +285,10 @@ class DirectHessianBuilder:
         self.bin_offset = int(bin_offset)
         nbins = fitter.indata.nbins
         dtype = fitter.indata.dtype
-        self.has_zv = fitter.bbstat.enabled and (
-            fitter.bbstat.proc_zero_var_mask is not None
+        self.has_zv = (
+            nbins > 0
+            and fitter.bbstat.enabled
+            and (fitter.bbstat.proc_zero_var_mask is not None)
         )
         if self.has_zv:
             zv_mask = fitter.bbstat.proc_zero_var_mask[:nbins]
@@ -299,76 +305,83 @@ class DirectHessianBuilder:
         else:
             self.unit_vc = None
 
-        self.abcd_info = self._init_abcd_info(
-            fitter.param_model, bin_offset=self.bin_offset, nbins=nbins
+        self.abcd_info = (
+            self._init_abcd_info(
+                fitter.param_model, bin_offset=self.bin_offset, nbins=nbins
+            )
+            if nbins > 0
+            else None
         )
         # Per-process sparsity metadata (computed once on device, ~50 ms):
         # detect processes with few active systematic columns (e.g. Fake),
         # zero trailing/leading columns, sparse nonzero norm rows (e.g. Wmunu
         # in Z-only shards), or zero fold differences so we skip redundant DGEMMs.
-        logk_real = fitter.logk[:nbins]
-        norm_real = fitter.indata.norm[:nbins]
         nproc = fitter.indata.nproc
         nsyst = fitter.indata.nsyst
-        sym = fitter.indata.symmetric_tensor
-        log_normal = fitter.indata.systematic_type == "log_normal"
         self.proc_active_cols = []
         self.proc_col_span = []
         self.proc_active_rows = []
         self.proc_has_fold_diff = []
         self.proc_has_split_var = []
         self.proc_has_zv = []
-        sw2f = getattr(fitter.indata, "sumw2_folds", None)
-        zv_full = fitter.bbstat.proc_zero_var_mask[:nbins] if self.has_zv else None
-        for p in range(nproc):
-            sub = logk_real[:, p, :] if sym else logk_real[:, p, :, :]
-            nz_mask = tf.reduce_any(tf.not_equal(sub, 0.0), axis=0 if sym else (0, 1))
-            cols = np.where(nz_mask.numpy())[0]
-            if len(cols) == 0:
-                self.proc_active_cols.append(np.empty(0, dtype=np.int32))
-                self.proc_col_span.append(None)
-            elif len(cols) <= max(64, nsyst // 4):
-                self.proc_active_cols.append(cols.astype(np.int32))
-                self.proc_col_span.append(None)
-            else:
-                self.proc_active_cols.append(None)
-                c_lo, c_hi = int(cols[0]), int(cols[-1]) + 1
-                if (c_hi - c_lo) <= int(0.85 * nsyst):
-                    self.proc_col_span.append((c_lo, c_hi))
-                else:
+        if nbins > 0:
+            logk_real = fitter.logk[:nbins]
+            norm_real = fitter.indata.norm[:nbins]
+            sym = fitter.indata.symmetric_tensor
+            log_normal = fitter.indata.systematic_type == "log_normal"
+            sw2f = getattr(fitter.indata, "sumw2_folds", None)
+            zv_full = fitter.bbstat.proc_zero_var_mask[:nbins] if self.has_zv else None
+            for p in range(nproc):
+                sub = logk_real[:, p, :] if sym else logk_real[:, p, :, :]
+                nz_mask = tf.reduce_any(
+                    tf.not_equal(sub, 0.0), axis=0 if sym else (0, 1)
+                )
+                cols = np.where(nz_mask.numpy())[0]
+                if len(cols) == 0:
+                    self.proc_active_cols.append(np.empty(0, dtype=np.int32))
                     self.proc_col_span.append(None)
-            if log_normal:
-                nz_rows = np.where(tf.not_equal(norm_real[:, p], 0.0).numpy())[0]
-                if len(nz_rows) == 0:
-                    self.proc_active_rows.append(tf.constant([], dtype=tf.int32))
-                elif len(nz_rows) <= nbins // 2:
-                    self.proc_active_rows.append(
-                        tf.constant(nz_rows.astype(np.int32), dtype=tf.int32)
-                    )
+                elif len(cols) <= max(64, nsyst // 4):
+                    self.proc_active_cols.append(cols.astype(np.int32))
+                    self.proc_col_span.append(None)
+                else:
+                    self.proc_active_cols.append(None)
+                    c_lo, c_hi = int(cols[0]), int(cols[-1]) + 1
+                    if (c_hi - c_lo) <= int(0.85 * nsyst):
+                        self.proc_col_span.append((c_lo, c_hi))
+                    else:
+                        self.proc_col_span.append(None)
+                if log_normal:
+                    nz_rows = np.where(tf.not_equal(norm_real[:, p], 0.0).numpy())[0]
+                    if len(nz_rows) == 0:
+                        self.proc_active_rows.append(tf.constant([], dtype=tf.int32))
+                    elif len(nz_rows) <= nbins // 2:
+                        self.proc_active_rows.append(
+                            tf.constant(nz_rows.astype(np.int32), dtype=tf.int32)
+                        )
+                    else:
+                        self.proc_active_rows.append(None)
                 else:
                     self.proc_active_rows.append(None)
-            else:
-                self.proc_active_rows.append(None)
-            has_fd = False
-            if getattr(fitter, "logk_folds", None) is not None:
-                lkf_p = (
-                    fitter.logk_folds[:, :nbins, p, :]
-                    if sym
-                    else fitter.logk_folds[:, :nbins, p, :, :]
+                has_fd = False
+                if getattr(fitter, "logk_folds", None) is not None:
+                    lkf_p = (
+                        fitter.logk_folds[:, :nbins, p, :]
+                        if sym
+                        else fitter.logk_folds[:, :nbins, p, :, :]
+                    )
+                    has_fd = bool(
+                        tf.reduce_any(tf.not_equal(lkf_p, sub[None, ...])).numpy()
+                    )
+                self.proc_has_fold_diff.append(has_fd)
+                has_sv = False
+                if sw2f is not None and int(sw2f.shape[0]) >= 2:
+                    v_p = sw2f[:, :nbins, p]
+                    pos_cnt = tf.reduce_sum(tf.cast(v_p > 0.0, tf.int32), axis=0)
+                    has_sv = bool(tf.reduce_any(pos_cnt >= 2).numpy())
+                self.proc_has_split_var.append(has_sv)
+                self.proc_has_zv.append(
+                    bool(tf.reduce_any(zv_full[:, p]).numpy()) if self.has_zv else False
                 )
-                has_fd = bool(
-                    tf.reduce_any(tf.not_equal(lkf_p, sub[None, ...])).numpy()
-                )
-            self.proc_has_fold_diff.append(has_fd)
-            has_sv = False
-            if sw2f is not None and int(sw2f.shape[0]) >= 2:
-                v_p = sw2f[:, :nbins, p]
-                pos_cnt = tf.reduce_sum(tf.cast(v_p > 0.0, tf.int32), axis=0)
-                has_sv = bool(tf.reduce_any(pos_cnt >= 2).numpy())
-            self.proc_has_split_var.append(has_sv)
-            self.proc_has_zv.append(
-                bool(tf.reduce_any(zv_full[:, p]).numpy()) if self.has_zv else False
-            )
 
         # Small compiled autodiff kernels (kept small so outer term/process loops
         # run eagerly with strict sequential VRAM lifecycle and near-zero trace time).
@@ -835,9 +848,19 @@ class DirectHessianBuilder:
                     elif (
                         use_fast_einsum
                         and log_normal
-                        and (arows is not None or self.proc_col_span[p] is not None)
+                        and (
+                            arows is not None
+                            or (
+                                self.proc_col_span[p] is not None
+                                and not self.proc_has_fold_diff[p]
+                            )
+                        )
                     ):
-                        cspan = self.proc_col_span[p]
+                        cspan = (
+                            None
+                            if self.proc_has_fold_diff[p]
+                            else self.proc_col_span[p]
+                        )
                         if cspan is not None:
                             c_lo, c_hi = cspan
                             lk_p = logk_term[:, p, c_lo:c_hi]
@@ -987,6 +1010,8 @@ class DirectHessianBuilder:
         """Compute local (H_aa, H_as, H_ss) for a single bin shard (no prior/reg)."""
         fitter = self.fitter
         nbins = fitter.indata.nbins
+        if nbins == 0:
+            return None, None, None
         nproc = fitter.indata.nproc
         dtype = fitter.indata.dtype
 
@@ -1790,6 +1815,8 @@ class ShardedDirectHessianBuilder:
 
         x0 = tf.identity(fitter.x)
         aux = self._read_aux()
+        if not profile and fitter.bbstat.enabled:
+            fitter._sync_shard_bbstat()
 
         def _run_shard(shard, builder):
             with tf.device(shard.device):
@@ -1820,7 +1847,10 @@ class ShardedDirectHessianBuilder:
             ss_parts = [tf.identity(r[2]) for r in results if r[2] is not None]
 
             if nsyst_need > 0:
-                H_ss = ss_parts[0] if len(ss_parts) == 1 else tf.add_n(ss_parts)
+                if ss_parts:
+                    H_ss = ss_parts[0] if len(ss_parts) == 1 else tf.add_n(ss_parts)
+                else:
+                    H_ss = tf.zeros([nsyst_need, nsyst_need], dtype=dtype)
             else:
                 H_ss = tf.zeros([0, 0], dtype=dtype)
 

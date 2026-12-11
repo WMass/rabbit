@@ -641,6 +641,12 @@ class MultiDeviceFitter(Fitter):
     def fisher_curvature(self, *args, **kwargs):
         self._unsharded("The Gauss-Newton covariance", "--covMode fisher")
 
+    def fisher_curvature_full(self, *args, **kwargs):
+        self._unsharded("The Gauss-Newton covariance", "--covMode fisher")
+
+    def hess_meat(self, *args, **kwargs):
+        self._unsharded("MC-stat de-biasing", "--mcStatDebias")
+
     def cov_twohalf_sandwich(self, *args, **kwargs):
         self._unsharded("MC-stat de-biasing", "--mcStatDebias kfold")
 
@@ -809,6 +815,19 @@ class MultiDeviceFitter(Fitter):
         """
         with tf.device("/CPU:0"):
             return super()._dxdvars(*args, **kwargs)
+
+    def _sync_shard_bbstat(self):
+        """Mirror fitter-level bbstat beta and beta0 variables into each shard."""
+        if not self.bbstat.enabled:
+            return
+        for shard in self.shards:
+            a, b = shard.indata.start, shard.indata.stop
+            shard.bbstat.beta.assign(self.bbstat.beta[a:b])
+            shard.bbstat.beta0.assign(self.bbstat.beta0[a:b])
+
+    def defaultassign(self):
+        super().defaultassign()
+        self._sync_shard_bbstat()
 
     def set_nobs(self, values, variances=None):
         super().set_nobs(values, variances)
@@ -1124,6 +1143,8 @@ class MultiDeviceFitter(Fitter):
                 self._cached_fit_hess = None
             dh = self._get_direct_hessian()
             if dh is not None:
+                if not profile and self.bbstat.enabled:
+                    self._sync_shard_bbstat()
                 val, grad = (
                     self.loss_val_grad()
                     if profile or not self.bbstat.enabled
