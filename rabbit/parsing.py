@@ -453,6 +453,14 @@ def common_parser():
         "it has to fit. Set 1 for the sequential loop.",
     )
     parser.add_argument(
+        "--noDirectHessian",
+        action="store_true",
+        default=False,
+        help="Disable the direct analytical Hessian / Fisher / meat path and "
+        "always assemble dense Hessians via autodiff (tape.jacobian or "
+        "--hvpBatch).",
+    )
+    parser.add_argument(
         "--hvpMethod",
         default="revrev",
         type=str,
@@ -610,6 +618,35 @@ def common_parser():
         "(the saturated sub-fit, a fit after --externalPostfit, likelihood-scan "
         "points, global asymmetric impact refits), cold otherwise; 'on': every "
         "fit; 'off': never (the behaviour before this option).",
+    )
+    parser.add_argument(
+        "--gnWarmStart",
+        default=False,
+        action="store_true",
+        help="Run a Gauss-Newton trust-region warm-start stage before exact-Hessian "
+        "minimization. Applies to dense-Hessian --minimizerMethod values "
+        "(tf-trust-exact, trust-exact, dogleg) when the direct analytical Hessian "
+        "builder is available (e.g. Ones, ABCDIsoMT, ExtendedABCDIsoMT, "
+        "SmoothABCDIsoMT, SmoothExtendedABCDIsoMT on dense tensors). Uses the exact "
+        "NLL value and gradient with a positive-semidefinite Gauss-Newton likelihood "
+        "curvature (plus exact parameter-only regularizer Hessians, which remain "
+        "PSD for convex regularizers) to descend rapidly from far away, then "
+        "polishes to convergence with the exact Hessian.",
+    )
+    parser.add_argument(
+        "--gnWarmStartGtol",
+        type=float,
+        default=1e-1,
+        help="Gradient 2-norm stopping threshold for the --gnWarmStart stage before "
+        "switching to exact-Hessian minimization (default: 0.1).",
+    )
+    parser.add_argument(
+        "--gnWarmStartMaxiter",
+        type=int,
+        default=150,
+        help="Maximum outer iterations for the --gnWarmStart stage (default: 150). "
+        "Capped at --minimizerMaxiter when set; Stage 2 then receives the full "
+        "--minimizerMaxiter budget.",
     )
     parser.add_argument(
         "--forceLinear",

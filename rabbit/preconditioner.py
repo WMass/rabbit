@@ -856,6 +856,136 @@ class Preconditioner:
                 ).T
         return out
 
+    def tf_hess_transforms(self):
+        """TF on-device counterparts of ``grad_to_internal`` and ``hess_to_internal``.
+
+        Keeps the dense Hessian resident on GPU for ``tf-trust-exact``,
+        computing ``T^T g`` and ``T^T H T`` via scatter-free permutation and
+        per-block GPU matmuls instead of downloading the matrix to CPU for
+        fancy-indexed numpy loops. Cached per Preconditioner instance.
+        """
+        if not self.blocks:
+            return None
+        cached = getattr(self, "_tf_hess_transforms_cache", None)
+        if cached is not None:
+            return cached
+        import tensorflow as tf
+
+        n = len(self.theta_ref)
+        diag_indices = []
+        diag_scales = []
+        multi_ops = []
+        touched = np.zeros(n, dtype=bool)
+        overlapping = False
+        for b in self.blocks:
+            idx = np.asarray(b.idx, dtype=np.int64)
+            if len(np.unique(idx)) != len(idx):
+                # Duplicate indices within a single block have undefined GPU
+                # scatter semantics; fall back to numpy hess_to_internal.
+                return None
+            if np.any(touched[idx]):
+                overlapping = True
+            touched[idx] = True
+
+        if overlapping:
+            # Overlapping blocks (e.g. repeated --preconditionParams entries
+            # with --preconditionBlocks expressions) must be applied
+            # sequentially in block order to match grad_to_internal and
+            # hess_to_internal.
+            seq_ops = []
+            for b in self.blocks:
+                gidx = tf.constant(b.idx, dtype=tf.int32)
+                sidx = tf.constant(b.idx.reshape(-1, 1), dtype=tf.int32)
+                linv = tf.constant(b.linv) if b.linv is not None else None
+                chol = tf.constant(b.chol) if b.linv is None else None
+                seq_ops.append((gidx, sidx, linv, chol))
+
+            def _apply_left_mat(M):
+                out = M
+                for gidx, sidx, linv, chol in seq_ops:
+                    sub = tf.gather(out, gidx, axis=0)
+                    if linv is not None:
+                        new = tf.matmul(tf.cast(linv, M.dtype), sub)
+                    else:
+                        new = tf.linalg.triangular_solve(
+                            tf.cast(chol, M.dtype), sub, lower=True
+                        )
+                    out = tf.tensor_scatter_nd_update(out, sidx, new)
+                return out
+
+        else:
+            for b in self.blocks:
+                if len(b.idx) == 1:
+                    diag_indices.append(int(b.idx[0]))
+                    if b.linv is not None:
+                        diag_scales.append(float(b.linv[0, 0]))
+                    else:
+                        diag_scales.append(1.0 / float(b.chol[0, 0]))
+                else:
+                    linv = tf.constant(b.linv) if b.linv is not None else None
+                    chol = tf.constant(b.chol) if b.linv is None else None
+                    multi_ops.append((b.idx, linv, chol))
+
+            rest_idx = np.flatnonzero(~touched).astype(np.int32)
+            perm_parts = []
+            sizes = []
+            has_diag = len(diag_indices) > 0
+            if has_diag:
+                perm_parts.append(np.asarray(diag_indices, dtype=np.int32))
+                sizes.append(len(diag_indices))
+                diag_scale_tf = tf.constant(diag_scales, dtype=tf.float64)
+            else:
+                diag_scale_tf = None
+
+            for idx, _, _ in multi_ops:
+                perm_parts.append(np.asarray(idx, dtype=np.int32))
+                sizes.append(len(idx))
+
+            has_rest = len(rest_idx) > 0
+            if has_rest:
+                perm_parts.append(rest_idx)
+                sizes.append(len(rest_idx))
+
+            perm = np.concatenate(perm_parts)
+            inv_perm = np.argsort(perm).astype(np.int32)
+            perm_tf = tf.constant(perm, dtype=tf.int32)
+            inv_perm_tf = tf.constant(inv_perm, dtype=tf.int32)
+
+            def _apply_left_mat(M):
+                M_perm = tf.gather(M, perm_tf, axis=0)
+                parts = tf.split(M_perm, sizes, axis=0)
+                out_parts = []
+                k = 0
+                if has_diag:
+                    out_parts.append(
+                        parts[k] * tf.cast(diag_scale_tf, M.dtype)[:, None]
+                    )
+                    k += 1
+                for _, linv, chol in multi_ops:
+                    sub = parts[k]
+                    k += 1
+                    if linv is not None:
+                        out_parts.append(tf.matmul(tf.cast(linv, M.dtype), sub))
+                    else:
+                        out_parts.append(
+                            tf.linalg.triangular_solve(
+                                tf.cast(chol, M.dtype), sub, lower=True
+                            )
+                        )
+                if has_rest:
+                    out_parts.append(parts[k])
+                return tf.gather(tf.concat(out_parts, axis=0), inv_perm_tf, axis=0)
+
+        @tf.function(jit_compile=False)
+        def _grad_hess_to_internal(grad, hess):
+            g_int = tf.squeeze(_apply_left_mat(grad[:, None]), axis=-1)
+            h_left = _apply_left_mat(hess)
+            h_int = tf.transpose(_apply_left_mat(tf.transpose(h_left)))
+            return g_int, h_int
+
+        self._tf_hess_transforms_cache = _grad_hess_to_internal
+        return _grad_hess_to_internal
+
     # -- diagnostics -----------------------------------------------------
 
     def summary(self):
