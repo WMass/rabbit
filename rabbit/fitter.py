@@ -6478,7 +6478,12 @@ class Fitter:
                             gn_msg = getattr(res_gn, "message", "")
                             res_gn.pop("_final_hess_state", None)
                             del res_gn
-                            if gn_ok or gn_status == 1:
+                            gn_normal_end = (
+                                gn_ok
+                                or gn_status == 1
+                                or (gn_status == 2 and self.gn_warm_start_gtol == 0.0)
+                            )
+                            if gn_normal_end:
                                 logger.info(
                                     f"[minimize] Gauss-Newton warm start finished in "
                                     f"{time.perf_counter() - _t_gn:.1f} s "
