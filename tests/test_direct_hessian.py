@@ -386,3 +386,106 @@ def test_direct_fisher_kfold_shared_normal_systematics(tmp_path):
         f._scalar_hessian("gn_f_ref", lambda: f._gn_shift(False))
     )
     assert _rel_fro(Ff_dir, Ff_ref) < 1e-12
+
+
+def test_direct_hessian_invalidation_on_init_fit_parms_and_opt_out(tmp_path):
+    """Swapping ParamModel via init_fit_parms clears cached direct Hessian state,
+    and --noDirectHessian disables the analytical path cleanly."""
+    from tests.test_sparse_fit import make_options
+
+    path = _make_abcd_tensor(tmp_path, extended=True, kfold=False)
+    indata = inputdata.FitInputData(str(path), None)
+    pm_ones = pmh.load_models([["Ones"]], indata)
+    pm_abcd = pmh.load_models(
+        [["SmoothExtendedABCDIsoMT", "order:2", "yieldCorrection:1", "Fake", "ch0"]],
+        indata,
+    )
+
+    opts = make_options(
+        binByBinStatType="gamma",
+        minimizerMethod="tf-trust-exact",
+        earlyStopping=20,
+    )
+    f = rfitter.Fitter(indata, pm_ones, opts, do_blinding=False)
+    f.set_nobs(indata.data_obs, variances=indata.data_var)
+    f.defaultassign()
+    f.minimize()
+    assert f.__dict__.get("_direct_hessian") is not None
+    assert f.__dict__.get("_cached_fit_hess") is not None
+    n_ones = int(f.x.shape[0])
+
+    # Swap ParamModel in place via init_fit_parms: both caches must be cleared
+    f.init_fit_parms(pm_abcd)
+    assert f.__dict__.get("_direct_hessian") is None
+    assert f.__dict__.get("_cached_fit_hess") is None
+    f.defaultassign()
+    n_abcd = int(f.x.shape[0])
+    assert n_abcd > n_ones
+    _, _, H_dir = f.loss_val_grad_hess(profile=True)
+    assert H_dir.shape == (n_abcd, n_abcd)
+    H_ref = f.hessian_from_hvps(batch=64, profile=True)
+    assert _rel_fro(H_dir, H_ref) < 1e-12
+
+    # Opt-out flag disables the direct builder
+    opts_off = make_options(
+        binByBinStatType="gamma",
+        noDirectHessian=True,
+        hvpBatch=64,
+    )
+    f_off = rfitter.Fitter(indata, pm_abcd, opts_off, do_blinding=False)
+    f_off.set_nobs(indata.data_obs, variances=indata.data_var)
+    f_off.defaultassign()
+    assert f_off._get_direct_hessian() is None
+    _, _, H_off = f_off.loss_val_grad_hess(profile=True)
+    assert _rel_fro(H_off, H_dir) < 1e-12
+
+
+def test_mcstat_warm_start_gtol_floor_and_restore(tmp_path, monkeypatch):
+    """Stage-1 ordinary-likelihood warm start floors gtol at 1e-3 and restores it."""
+    from tests.test_sparse_fit import make_options
+
+    path = _make_abcd_tensor(tmp_path, extended=False, kfold=True)
+    indata = inputdata.FitInputData(str(path), None)
+    pm = pmh.load_models([["Ones"]], indata)
+
+    for user_gtol, expected_stage1 in [(None, 1e-3), (1e-6, 1e-3), (1e-2, 1e-2)]:
+        opts = make_options(
+            mcStatDebias="kfold",
+            binByBinStatType="gamma",
+            minimizerMethod="tf-trust-exact",
+            minimizerGtol=user_gtol,
+        )
+        f = rfitter.Fitter(indata, pm, opts, do_blinding=False)
+        f.set_nobs(indata.data_obs, variances=indata.data_var)
+        f.defaultassign()
+
+        seen = []
+
+        def fake_minimize(warm_start=False):
+            seen.append((f._mcstat_debias_suspended, f.minimizer_gtol))
+            return None
+
+        monkeypatch.setattr(f, "_minimize", fake_minimize)
+        f.minimize(mcstat_warm_start=True)
+        assert seen == [(True, expected_stage1), (False, user_gtol)]
+        assert f.minimizer_gtol == user_gtol
+
+    # Verify restoration even if Stage 1 raises
+    opts_err = make_options(
+        mcStatDebias="kfold",
+        binByBinStatType="gamma",
+        minimizerMethod="tf-trust-exact",
+        minimizerGtol=1e-6,
+    )
+    f_err = rfitter.Fitter(indata, pm, opts_err, do_blinding=False)
+    f_err.set_nobs(indata.data_obs, variances=indata.data_var)
+    f_err.defaultassign()
+
+    def boom(warm_start=False):
+        raise RuntimeError("stage1 failure")
+
+    monkeypatch.setattr(f_err, "_minimize", boom)
+    with pytest.raises(RuntimeError, match="stage1 failure"):
+        f_err.minimize(mcstat_warm_start=True)
+    assert f_err.minimizer_gtol == 1e-6
+    assert not f_err._mcstat_debias_suspended

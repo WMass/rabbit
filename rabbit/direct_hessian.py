@@ -32,6 +32,8 @@ def _is_fast_abcd_model(pm):
 
 def can_use_direct_hessian(fitter):
     """Return True when the direct analytical Hessian covers ``fitter`` exactly."""
+    if not getattr(fitter, "use_direct_hessian", True):
+        return False
     if fitter.indata.sparse:
         return False
     if fitter.covarianceFit:
