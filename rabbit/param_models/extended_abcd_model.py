@@ -19,7 +19,12 @@ so f(x_signal) = f(x_sideband)² / f(x_extra-sideband).
 import numpy as np
 import tensorflow as tf
 
-from rabbit.param_models.abcd_model import _build_param_names, _get_global_indices
+from rabbit.param_models.abcd_model import (
+    _assemble_abcd_rnorm,
+    _build_abcd_column_plan,
+    _build_param_names,
+    _get_global_indices,
+)
 from rabbit.param_models.param_model import ParamModel
 
 
@@ -155,6 +160,22 @@ class ExtendedABCD(ParamModel):
             )
         }
 
+        self._proc_idx = proc_idx
+        self._column_plan = _build_abcd_column_plan(
+            indata,
+            proc_idx,
+            {
+                "A": channel_A,
+                "B": channel_B,
+                "C": channel_C,
+                "D": channel_D,
+                "Ax": channel_Ax,
+                "Bx": channel_Bx,
+            },
+            self._active_nonfull,
+            self._idx,
+        )
+
         # Parameter names: A, B, C, Ax, Bx (5 regions × n_bins)
         names = []
         for ch_dict, region_label in [
@@ -265,6 +286,17 @@ class ExtendedABCD(ParamModel):
             d = d * self.mc_factor_D
 
         nbins = self.indata.nbinsfull if full else self.indata.nbins
+        plan = self._column_plan[bool(full)]
+        if plan is not None:
+            return _assemble_abcd_rnorm(
+                plan,
+                {"A": a, "B": b, "C": c, "D": d, "Ax": ax, "Bx": bx},
+                nbins,
+                self.indata.nproc,
+                self._proc_idx,
+                self.indata.dtype,
+            )
+
         rnorm = tf.ones([nbins, self.indata.nproc], dtype=self.indata.dtype)
 
         # Python-level control flow resolved at @tf.function trace time

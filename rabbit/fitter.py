@@ -173,6 +173,12 @@ class Fitter:
         self.earlyStopping = options.earlyStopping
         self.stallRelTol = getattr(options, "stallRelTol", 0.0)
         self.globalImpactsFromJVP = globalImpactsFromJVP
+        self.global_impacts_eager = getattr(options, "globalImpactsEager", "auto")
+        if self.global_impacts_eager not in ("auto", "on", "off"):
+            raise ValueError(
+                f"Invalid globalImpactsEager={self.global_impacts_eager!r}; "
+                "expected one of 'auto', 'on', 'off'."
+            )
 
         if self.indata.systematic_type not in Fitter.valid_systematic_types:
             raise RuntimeError(
@@ -2880,7 +2886,7 @@ class Fitter:
         sandwich meat under --covMode fisher."""
         return self._fisher_core(hess_meat, False)
 
-    def cov_twohalf_sandwich(self, A, covMode="observed"):
+    def cov_twohalf_sandwich(self, A, covMode="observed", Ainv=None):
         """Two-half / k-fold robust (sandwich) covariance Sigma = A^-1 H A^-1.
 
         Bread A = the de-biased (jackknife) curvature; meat H = the full-sample
@@ -2891,7 +2897,8 @@ class Fitter:
         in the requested mode.
         """
         H = self.mcstat_meat(covMode)
-        Ainv = tf.linalg.inv(A)
+        if Ainv is None:
+            Ainv = tf.linalg.inv(A)
         return Ainv @ tf.cast(H, Ainv.dtype) @ Ainv
 
     def mcstat_reported_cov(self, bread, cov_curv, covMode="observed"):
@@ -2906,7 +2913,11 @@ class Fitter:
             return self.cov_dataprop_sandwich(cov_curv)
         if self.mcStatDebias == "continuousM":
             return self.cov_mcstat_sandwich(bread)
-        return self.cov_twohalf_sandwich(bread, covMode=covMode)
+        return self.cov_twohalf_sandwich(
+            bread,
+            covMode=covMode,
+            Ainv=cov_curv if len(self.frozen_params) == 0 else None,
+        )
 
     def mcstat_postfit_covariances(self, grad, hess):
         """(edmval, bread, curvature covariance, reported covariance) at the
@@ -3093,7 +3104,19 @@ class Fitter:
         def loss(F):
             self._mcstat_fold_override = F
             try:
-                return self._compute_loss()
+                # Only the rescaled half terms depend on F; the full-sample
+                # term, priors, regularizers, external terms, and compensator
+                # have identically zero derivative with respect to F.
+                _, w_A, w_B = self.jackknife_weights
+                (n_A, beta_A), (n_B, beta_B) = self._profiled_half_terms(profile=True)
+                l = -w_A * self._compute_ln(n_A) - w_B * self._compute_ln(n_B)
+                if self.bbstat.enabled:
+                    l = (
+                        l
+                        - w_A * self._compute_lbeta(beta_A)
+                        - w_B * self._compute_lbeta(beta_B)
+                    )
+                return l
             finally:
                 self._mcstat_fold_override = None
 
@@ -3760,7 +3783,19 @@ class Fitter:
         # assembling it from HVPs (--hvpBatch) runs a Python loop.
         hess_no_bbb = None
         if self.bbstat.enabled:
-            _, _, hess_no_bbb = self.loss_val_grad_hess(profile=False)
+            nstat = (
+                self.param_model.npoi
+                + self.param_model.npou
+                + self.indata.nsystnoconstraint
+            )
+            npar = int(self.x.shape[0])
+            if nstat == 0:
+                hess_no_bbb = tf.zeros([0, 0], dtype=self.indata.dtype)
+            elif self.hessian_from_hvp and nstat < npar:
+                cols = self.hessian_from_hvps(block=np.arange(nstat), profile=False)
+                hess_no_bbb = tf.constant(cols[:nstat, :], dtype=self.indata.dtype)
+            else:
+                _, _, hess_no_bbb = self.loss_val_grad_hess(profile=False)
         if cov is None:
             cov = self.cov
         if self.postfit_faces is not None:
@@ -3855,10 +3890,12 @@ class Fitter:
         return impacts, impacts_grouped
 
     @tf.function
-    def global_impacts_parms(self, cov=None, mcstat_extra_var=None):
-        # cov: covariance to decompose (default self.cov). For a de-biased fit
-        # pass the de-biased CURVATURE covariance so the global-impact groups
-        # (theta0 / nobs / beta0 / syst) decompose it consistently.
+    def _global_impacts_parms_graph(self, cov=None, mcstat_extra_var=None):
+        return self._global_impacts_parms_impl(
+            cov=cov, mcstat_extra_var=mcstat_extra_var
+        )
+
+    def _global_impacts_parms_impl(self, cov=None, mcstat_extra_var=None):
         if cov is None:
             cov = self.cov
         param_groupidxs = [idxs for _, idxs in self._resolved_param_impact_groups()]
@@ -3879,6 +3916,40 @@ class Fitter:
             cov,
             param_groupidxs=param_groupidxs,
             mcstat_extra_var=mcstat_extra_var,
+        )
+
+    def _use_eager_global_impacts(self, eager=None):
+        if self.indata.sparse:
+            if eager is True or (eager is None and self.global_impacts_eager == "on"):
+                logger.warning(
+                    "Ignoring eager global impacts for sparse tensor; "
+                    "using @tf.function graph mode."
+                )
+            return False
+        if eager is not None:
+            return bool(eager)
+        if self.global_impacts_eager == "on":
+            return True
+        if self.global_impacts_eager == "off":
+            return False
+        # "auto": eager avoids @tf.function tracing overhead when no inner
+        # pfor/Jacobian loop is needed (bin-by-bin stat disabled, or forward-
+        # mode JVP with at most one POI/NOI target).
+        if not self.bbstat.enabled:
+            return True
+        n_targets = self.param_model.npoi + len(self.indata.noiidxs)
+        return bool(self.globalImpactsFromJVP and n_targets <= 1)
+
+    def global_impacts_parms(self, cov=None, mcstat_extra_var=None, eager=None):
+        # cov: covariance to decompose (default self.cov). For a de-biased fit
+        # pass the de-biased CURVATURE covariance so the global-impact groups
+        # (theta0 / nobs / beta0 / syst) decompose it consistently.
+        if self._use_eager_global_impacts(eager=eager):
+            return self._global_impacts_parms_impl(
+                cov=cov, mcstat_extra_var=mcstat_extra_var
+            )
+        return self._global_impacts_parms_graph(
+            cov=cov, mcstat_extra_var=mcstat_extra_var
         )
 
     @tf.function
@@ -4564,7 +4635,7 @@ class Fitter:
             indices = self.indata.norm.indices
             normvalues = self.indata.norm.values[:, None]
             rnorm_init_at_norm = self.rnorm_init_at_norm
-            nbins_out = int(self.indata.norm.dense_shape[0])
+            nbins_out = self.indata.nbinsfull
             if not full and self.indata.nbinsmasked:
                 keep = indices[:, 0] < self.indata.nbins
                 indices = tf.boolean_mask(indices, keep)

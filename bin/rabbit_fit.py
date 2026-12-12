@@ -251,6 +251,20 @@ def make_parser():
         """,
     )
     parser.add_argument(
+        "--globalImpactsEager",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help=(
+            "Execution mode for global_impacts_parms: "
+            "'auto' (default) runs eagerly for dense models when no inner pfor/Jacobian "
+            "loop is needed (--noBinByBinStat, or JVP mode with at most one POI/NOI target) "
+            "and uses @tf.function graph mode otherwise (sparse models, "
+            "--globalImpactsDisableJVP, or multi-target fits); "
+            "'on' forces eager mode (falling back to graph mode for sparse models); "
+            "'off' forces @tf.function graph mode (useful across many toys/pseudodata sets)."
+        ),
+    )
+    parser.add_argument(
         "--nonProfiledImpacts",
         default=False,
         action="store_true",
@@ -1063,15 +1077,25 @@ def fit(args, fitter, ws, dofit=True):
                 )
                 if fitter.mcStatDebias != "continuousM":
                     # effective number of fitted parameters tr(A^-1 H) over the
-                    # floating parameters, for the goodness of fit (mcstat_gof)
+                    # floating parameters, for the goodness of fit (mcstat_gof).
+                    # tr((M1 @ M2)[fl, fl]) = sum_{i in fl, k} M1[i, k] * M2[k, i]
+                    # computed in O(n^2) on device rather than O(n^3) matmul on CPU.
                     fl = fitter.floating_indices
                     if _debiascov == "sandwich":
-                        AinvH = np.asarray(cov) @ np.asarray(bread)
+                        m1, m2 = cov, tf.cast(bread, cov.dtype)
                     else:
-                        AinvH = np.asarray(cov_curv) @ np.asarray(
-                            fitter.mcstat_meat(_covmode)
+                        m1 = cov_curv
+                        m2 = tf.cast(fitter.mcstat_meat(_covmode), cov_curv.dtype)
+                    if len(fl) == int(m1.shape[0]):
+                        mcstat_gof_trace = float(tf.reduce_sum(m1 * tf.transpose(m2)))
+                    else:
+                        fl_tf = tf.constant(fl, dtype=tf.int32)
+                        mcstat_gof_trace = float(
+                            tf.reduce_sum(
+                                tf.gather(m1, fl_tf, axis=0)
+                                * tf.transpose(tf.gather(m2, fl_tf, axis=1))
+                            )
                         )
-                    mcstat_gof_trace = float(np.trace(AinvH[np.ix_(fl, fl)]))
 
             ws.add_cov_hist(cov)
 

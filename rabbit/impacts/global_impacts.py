@@ -83,7 +83,12 @@ def _compute_global_impacts_beta0_jvp(
             return acc.jvp(beta)
 
         tangents = tf.transpose(cov_dexpdx)
-        dbetadx_cov_dexpdx = tf.vectorized_map(_tangents, tangents)
+        if tangents.shape[0] == 1:
+            # Common case (single POI/NOI): avoid pfor/vectorized_map tracing
+            # overhead for a length-1 batch.
+            dbetadx_cov_dexpdx = tf.expand_dims(_tangents(tangents[0]), axis=0)
+        else:
+            dbetadx_cov_dexpdx = tf.vectorized_map(_tangents, tangents)
 
         # flatten all but first axes
         dbetadx_cov_dexpdx = tf.reshape(
@@ -224,15 +229,28 @@ def _grouped_columns(impacts_x0_sq, group_idxs):
     n_groups]. group_idxs is a (ragged) list of full-x column-index lists, so
     syst and ParamModel sources are handled identically and a group may mix
     both."""
-    return tf.transpose(
-        tf.map_fn(
-            lambda idxs: _compute_global_impact_group(impacts_x0_sq, idxs),
-            tf.ragged.constant(group_idxs, dtype=tf.int64),
-            fn_output_signature=tf.TensorSpec(
-                shape=(impacts_x0_sq.shape[0],), dtype=impacts_x0_sq.dtype
-            ),
+    n_groups = len(group_idxs)
+    if n_groups == 0:
+        return tf.zeros([tf.shape(impacts_x0_sq)[0], 0], dtype=impacts_x0_sq.dtype)
+    flat_cols = []
+    group_ids = []
+    for gi, idxs in enumerate(group_idxs):
+        for c in idxs:
+            flat_cols.append(int(c))
+            group_ids.append(gi)
+    if not flat_cols:
+        return tf.zeros(
+            [tf.shape(impacts_x0_sq)[0], n_groups], dtype=impacts_x0_sq.dtype
+        )
+    gathered = tf.gather(impacts_x0_sq, tf.constant(flat_cols, dtype=tf.int64), axis=-1)
+    summed = tf.transpose(
+        tf.math.unsorted_segment_sum(
+            tf.transpose(gathered),
+            tf.constant(group_ids, dtype=tf.int32),
+            num_segments=n_groups,
         )
     )
+    return tf.sqrt(summed)
 
 
 def _prepend_append_groups(

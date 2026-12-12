@@ -749,44 +749,145 @@ class Preconditioner:
         For the matrix-free (HVP) native subproblem the reparameterisation
         must run *inside* the compiled CG loop -- once per Hessian-vector
         product -- so the numpy implementations above cannot be used there.
-        The block matrices are captured as tf constants once; each
-        application is gather -> dense matvec -> scatter per block, the same
-        parallel-GEMV rationale as the cached L^-1 on the numpy side.
+        Uses a scatter-free permutation (gather -> split -> fused 1x1 scale +
+        dense block matvecs -> concat -> inverse gather) when blocks are
+        disjoint so op-determinism never serializes per-block
+        ``tensor_scatter_nd_update`` calls on GPU, falling back to the
+        sequential per-block scatter loop when blocks overlap.
         """
         if not self.blocks:
             return None
         import tensorflow as tf
 
-        ops = []
+        n = len(self.theta_ref)
+        touched = np.zeros(n, dtype=bool)
+        overlapping = False
         for b in self.blocks:
-            gather_idx = tf.constant(b.idx, dtype=tf.int64)
-            scatter_idx = tf.constant(b.idx.reshape(-1, 1), dtype=tf.int64)
-            linv = tf.constant(b.linv) if b.linv is not None else None
-            chol = tf.constant(b.chol) if b.linv is None else None
-            ops.append((gather_idx, scatter_idx, linv, chol))
+            idx = np.asarray(b.idx, dtype=np.int64)
+            if len(np.unique(idx)) != len(idx) or np.any(touched[idx]):
+                overlapping = True
+                break
+            touched[idx] = True
 
-        def _apply(v, transpose):
-            # transpose=True: T v (L^-T per block); False: T^T v (L^-1)
-            out = v
-            for gidx, sidx, linv, chol in ops:
-                sub = tf.gather(out, gidx)
-                if linv is not None:
-                    new = tf.linalg.matvec(linv, sub, transpose_a=transpose)
+        if overlapping:
+            # Overlapping blocks (e.g. from --preconditionBlocks expressions
+            # with overlapping --preconditionParams) must be applied
+            # sequentially in block order to match _apply_T/_apply_TT.
+            ops = []
+            for b in self.blocks:
+                idx = np.asarray(b.idx, dtype=np.int64)
+                if len(idx) == 0:
+                    continue
+                gather_idx = tf.constant(idx, dtype=tf.int64)
+                scatter_idx = tf.constant(idx.reshape(-1, 1), dtype=tf.int64)
+                linv = tf.constant(b.linv) if b.linv is not None else None
+                chol = tf.constant(b.chol) if b.linv is None else None
+                ops.append((gather_idx, scatter_idx, linv, chol))
+
+            def _apply_seq(v, transpose):
+                # transpose=True: T v (L^-T per block); False: T^T v (L^-1)
+                out = v
+                for gidx, sidx, linv, chol in ops:
+                    sub = tf.gather(out, gidx)
+                    if linv is not None:
+                        new = tf.linalg.matvec(
+                            tf.cast(linv, v.dtype), sub, transpose_a=transpose
+                        )
+                    else:
+                        new = tf.squeeze(
+                            tf.linalg.triangular_solve(
+                                tf.cast(chol, v.dtype),
+                                sub[:, None],
+                                lower=True,
+                                adjoint=transpose,
+                            ),
+                            axis=-1,
+                        )
+                    out = tf.tensor_scatter_nd_update(out, sidx, new)
+                return out
+
+            _apply_impl = _apply_seq
+        else:
+            diag_indices = []
+            diag_scales = []
+            multi_ops = []
+            for b in self.blocks:
+                if len(b.idx) == 0:
+                    continue
+                if len(b.idx) == 1:
+                    diag_indices.append(int(b.idx[0]))
+                    if b.linv is not None:
+                        diag_scales.append(float(b.linv[0, 0]))
+                    else:
+                        diag_scales.append(1.0 / float(b.chol[0, 0]))
                 else:
-                    new = tf.squeeze(
-                        tf.linalg.triangular_solve(
-                            chol, sub[:, None], lower=True, adjoint=transpose
-                        ),
-                        axis=-1,
-                    )
-                out = tf.tensor_scatter_nd_update(out, sidx, new)
-            return out
+                    linv = tf.constant(b.linv) if b.linv is not None else None
+                    chol = tf.constant(b.chol) if b.linv is None else None
+                    multi_ops.append((b.idx, linv, chol))
+
+            rest_idx = np.flatnonzero(~touched).astype(np.int32)
+            perm_parts = []
+            sizes = []
+            has_diag = len(diag_indices) > 0
+            if has_diag:
+                perm_parts.append(np.asarray(diag_indices, dtype=np.int32))
+                sizes.append(len(diag_indices))
+                diag_scale_tf = tf.constant(diag_scales, dtype=tf.float64)
+            else:
+                diag_scale_tf = None
+
+            for idx, _, _ in multi_ops:
+                perm_parts.append(np.asarray(idx, dtype=np.int32))
+                sizes.append(len(idx))
+
+            has_rest = len(rest_idx) > 0
+            if has_rest:
+                perm_parts.append(rest_idx)
+                sizes.append(len(rest_idx))
+
+            perm = np.concatenate(perm_parts)
+            inv_perm = np.argsort(perm).astype(np.int32)
+            perm_tf = tf.constant(perm, dtype=tf.int32)
+            inv_perm_tf = tf.constant(inv_perm, dtype=tf.int32)
+
+            def _apply_perm(v, transpose):
+                # transpose=True: T v (L^-T per block); False: T^T v (L^-1)
+                v_perm = tf.gather(v, perm_tf)
+                parts = tf.split(v_perm, sizes)
+                out_parts = []
+                k = 0
+                if has_diag:
+                    out_parts.append(parts[k] * tf.cast(diag_scale_tf, v.dtype))
+                    k += 1
+                for _, linv, chol in multi_ops:
+                    sub = parts[k]
+                    k += 1
+                    if linv is not None:
+                        new = tf.linalg.matvec(
+                            tf.cast(linv, v.dtype), sub, transpose_a=transpose
+                        )
+                    else:
+                        new = tf.squeeze(
+                            tf.linalg.triangular_solve(
+                                tf.cast(chol, v.dtype),
+                                sub[:, None],
+                                lower=True,
+                                adjoint=transpose,
+                            ),
+                            axis=-1,
+                        )
+                    out_parts.append(new)
+                if has_rest:
+                    out_parts.append(parts[k])
+                return tf.gather(tf.concat(out_parts, axis=0), inv_perm_tf)
+
+            _apply_impl = _apply_perm
 
         def apply_T(v):
-            return _apply(v, True)
+            return _apply_impl(v, True)
 
         def apply_TT(v):
-            return _apply(v, False)
+            return _apply_impl(v, False)
 
         return apply_T, apply_TT
 

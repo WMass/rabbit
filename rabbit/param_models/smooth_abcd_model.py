@@ -20,7 +20,11 @@ import itertools
 import numpy as np
 import tensorflow as tf
 
-from rabbit.param_models.abcd_model import _get_global_indices
+from rabbit.param_models.abcd_model import (
+    _assemble_abcd_rnorm,
+    _build_abcd_column_plan,
+    _get_global_indices,
+)
 from rabbit.param_models.param_model import ParamModel
 
 
@@ -248,6 +252,16 @@ class SmoothABCD(ParamModel):
             for r in "ABCD"
         }
 
+        self._proc_idx = proc_idx
+        self._column_plan = _build_abcd_column_plan(
+            indata,
+            proc_idx,
+            {"A": channel_A, "B": channel_B, "C": channel_C, "D": channel_D},
+            self._active_nonfull,
+            self._idx,
+            smoothing_axis=smoothing_axis,
+        )
+
         # Parameter names: region × outer_bin × poly_coeff
         names = []
         for region, ch_dict in zip("ABC", [channel_A, channel_B, channel_C]):
@@ -371,25 +385,12 @@ class SmoothABCD(ParamModel):
             param: 1D tensor of length 3 * n_outer * (order+1).
             full: if True return [nbinsfull, nproc]; else [nbins, nproc].
         """
-        n_coeffs = self.n_outer * (self.order + 1)
-
-        # Reshape to [n_outer, order+1] for each region
-        params_A = tf.reshape(param[:n_coeffs], [self.n_outer, self.order + 1])
-        params_B = tf.reshape(
-            param[n_coeffs : 2 * n_coeffs], [self.n_outer, self.order + 1]
+        # Batched Chebyshev evaluation for regions A, B, C: [3, n_outer, n_smooth]
+        params_all = tf.reshape(param, [3 * self.n_outer, self.order + 1])
+        vals_all = tf.reshape(
+            tf.exp(tf.matmul(params_all, self.basis)), [3, self.n_outer * self.n_smooth]
         )
-        params_C = tf.reshape(param[2 * n_coeffs :], [self.n_outer, self.order + 1])
-
-        # Evaluate exp(polynomial): [n_outer, n_smooth]
-        # self.basis is a constant of shape [order+1, n_smooth] with Chebyshev T_k rows
-        a = tf.exp(tf.matmul(params_A, self.basis))
-        b = tf.exp(tf.matmul(params_B, self.basis))
-        c = tf.exp(tf.matmul(params_C, self.basis))
-
-        # Flatten to [n_outer * n_smooth] = [n_total_bins per region]
-        a_flat = tf.reshape(a, [-1])
-        b_flat = tf.reshape(b, [-1])
-        c_flat = tf.reshape(c, [-1])
+        a_flat, b_flat, c_flat = vals_all[0], vals_all[1], vals_all[2]
 
         b_safe = tf.where(b_flat == 0.0, tf.ones_like(b_flat) * 1e-10, b_flat)
         d_flat = a_flat * c_flat / b_safe
@@ -397,6 +398,17 @@ class SmoothABCD(ParamModel):
             d_flat = d_flat * self.mc_factor_D
 
         nbins = self.indata.nbinsfull if full else self.indata.nbins
+        plan = self._column_plan[bool(full)]
+        if plan is not None:
+            return _assemble_abcd_rnorm(
+                plan,
+                {"A": a_flat, "B": b_flat, "C": c_flat, "D": d_flat},
+                nbins,
+                self.indata.nproc,
+                self._proc_idx,
+                self.indata.dtype,
+            )
+
         rnorm = tf.ones([nbins, self.indata.nproc], dtype=self.indata.dtype)
 
         # Python-level control flow resolved at @tf.function trace time
