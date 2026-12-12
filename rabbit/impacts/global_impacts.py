@@ -73,7 +73,11 @@ def _compute_global_impacts_beta0_jvp(
     impacts_beta_shape = (*beta_shape, cov_dexpdx.shape[-1])
     impacts_beta0 = tf.zeros(shape=impacts_beta_shape, dtype=cov_dexpdx.dtype)
 
-    if profile:
+    # With no columns (no POIs and no NOIs) there is nothing to propagate and the
+    # zeros above are the answer. tf.vectorized_map over an empty batch is not
+    # safe: pfor's fallbacks fail on it for the ABCD-family models, stacking the
+    # empty outputs of a while_loop or adding operands whose shapes disagree.
+    if profile and cov_dexpdx.shape[-1] != 0:
         # dbeta/dx is None if not profiled (no relation)
         def _tangents(tangent_vector):
             with tf.autodiff.ForwardAccumulator(x, tangent_vector) as acc:
