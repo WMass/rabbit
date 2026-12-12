@@ -1,12 +1,12 @@
 """Global impacts of a fit with no POIs and no NOIs.
 
-A fit with only an ABCD background model (--paramModel ABCD ...) has neither a
-POI nor an NOI, so the global impacts have no rows. The default (JVP) beta0
-impacts ran tf.vectorized_map over an empty batch of tangents. The ABCD
-models' tensor_scatter_nd_update cannot be vectorised, so pfor fell back to a
-while_loop, and stacking its zero outputs crashed rabbit_fit --globalImpacts
-after the fit with "Tried to stack elements of an empty list with
-non-fully-defined element_shape".
+A fit with only an ABCD-family background model (--paramModel ABCD ...) has
+neither a POI nor an NOI, so the global impacts have no rows. The default (JVP)
+beta0 impacts ran tf.vectorized_map over an empty batch of tangents, and pfor
+failed on it, so rabbit_fit --globalImpacts crashed after the fit. ABCD failed
+with "Tried to stack elements of an empty list with non-fully-defined
+element_shape" while its tensor_scatter_nd_update fell back to a while_loop;
+SmoothABCD still fails once that scatter is gone, with an AddN shape mismatch.
 """
 
 import os
@@ -20,7 +20,11 @@ from rabbit import fitter, inputdata, tensorwriter
 from rabbit.param_models.helpers import load_models
 from tests.test_sparse_fit import make_options
 
-ABCD = ["ABCD", "nonprompt", "ch_A", "ch_B", "ch_C", "ch_D"]
+REGIONS = ["nonprompt", "ch_A", "ch_B", "ch_C", "ch_D"]
+MODELS = {
+    "abcd": ["ABCD", *REGIONS],
+    "smooth_abcd": ["SmoothABCD", "pt", *REGIONS],
+}
 
 BBB = {
     "gamma_lite": dict(binByBinStatType="gamma"),
@@ -85,8 +89,9 @@ def abcd_tensor():
 
 @pytest.mark.parametrize("bbb", list(BBB))
 @pytest.mark.parametrize("jvp", [True, False])
-def test_no_targets_gives_empty_impacts(abcd_tensor, bbb, jvp):
-    ntargets, impacts = _global_impacts(abcd_tensor, [ABCD], bbb, jvp)
+@pytest.mark.parametrize("model", list(MODELS))
+def test_no_targets_gives_empty_impacts(abcd_tensor, model, bbb, jvp):
+    ntargets, impacts = _global_impacts(abcd_tensor, [MODELS[model]], bbb, jvp)
     assert ntargets == 0
     for r in impacts:
         assert r.shape[0] == 0
@@ -94,10 +99,11 @@ def test_no_targets_gives_empty_impacts(abcd_tensor, bbb, jvp):
 
 
 @pytest.mark.parametrize("bbb", list(BBB))
-def test_one_target_jvp_matches_backward_mode(abcd_tensor, bbb):
-    """With the signal strength as a POI the same model still vectorises, and the
-    JVP and backward-mode results agree."""
-    models = [["Mu"], ABCD]
+@pytest.mark.parametrize("model", list(MODELS))
+def test_one_target_jvp_matches_backward_mode(abcd_tensor, model, bbb):
+    """With the signal strength as a POI the JVP and backward-mode results
+    agree."""
+    models = [["Mu"], MODELS[model]]
     _, ref = _global_impacts(abcd_tensor, models, bbb, jvp=False)
     ntargets, jvp = _global_impacts(abcd_tensor, models, bbb, jvp=True)
     assert ntargets == 1

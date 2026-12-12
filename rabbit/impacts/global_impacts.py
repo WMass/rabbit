@@ -75,9 +75,8 @@ def _compute_global_impacts_beta0_jvp(
 
     # With no columns (no POIs and no NOIs) there is nothing to propagate and the
     # zeros above are the answer. tf.vectorized_map over an empty batch is not
-    # safe: an op it cannot vectorise (the tensor_scatter_nd_update of the ABCD
-    # models) falls back to a while_loop, and stacking that loop's zero outputs
-    # fails with "Tried to stack elements of an empty list".
+    # safe: pfor's fallbacks fail on it for the ABCD-family models, stacking the
+    # empty outputs of a while_loop or adding operands whose shapes disagree.
     if profile and cov_dexpdx.shape[-1] != 0:
         # dbeta/dx is None if not profiled (no relation)
         def _tangents(tangent_vector):
