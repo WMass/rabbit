@@ -241,6 +241,7 @@ class Fitter:
         self.hessian_from_hvp = hvp_batch is not None
         # `or 256` would turn an explicit 0 into the default; test None
         self.hvp_batch = 256 if hvp_batch is None else int(hvp_batch)
+        self.hessian_packing = getattr(options, "hessianPacking", "off")
         self.use_direct_hessian = not getattr(options, "noDirectHessian", False)
         # Optional parameter preconditioning (see rabbit/preconditioner.py).
         # getattr so callers that build options objects by hand keep working.

@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import tensorflow as tf
 
+from rabbit import packed_hessian
 from rabbit.param_models.abcd_model import ABCD
 from rabbit.param_models.extended_abcd_model import ExtendedABCD
 from rabbit.param_models.smooth_abcd_model import SmoothABCD
@@ -280,7 +281,7 @@ def _bin_loss_derivs(
 class DirectHessianBuilder:
     """Caches tiny index/mask tensors and compiled TF functions for direct Hessians."""
 
-    def __init__(self, fitter, bin_offset=0):
+    def __init__(self, fitter, bin_offset=0, parent=None):
         self.fitter = fitter
         self.bin_offset = int(bin_offset)
         nbins = fitter.indata.nbins
@@ -382,6 +383,34 @@ class DirectHessianBuilder:
                 self.proc_has_zv.append(
                     bool(tf.reduce_any(zv_full[:, p]).numpy()) if self.has_zv else False
                 )
+
+        self.packed_processes = {}
+        self.packed_jacobian = None
+        # Restrict the extra planning pass to large dense contractions.
+        owner = fitter if parent is None else parent
+        packing = getattr(owner, "hessian_packing", "off")
+        if (
+            nbins > 0
+            and sym
+            and log_normal
+            and packing != "off"
+            and packed_hessian.large_enough(nbins, nsyst)
+        ):
+            channel_info = getattr(owner.indata, "channel_info", {})
+            cuts = {ch["stop"] - self.bin_offset for ch in channel_info.values()}
+            edges = [0] + sorted(i for i in cuts if 0 < i < nbins) + [nbins]
+            if packing == "compact":
+                edges = [0, nbins]
+            elif len(edges) > 9:
+                edges = np.linspace(0, nbins, 9, dtype=int).tolist()
+            self.packed_processes, self.packed_jacobian = packed_hessian.make_plans(
+                logk_real,
+                norm_real,
+                edges,
+                self.proc_active_cols,
+                self.proc_col_span,
+                self.proc_active_rows,
+            )
 
         # Small compiled autodiff kernels (kept small so outer term/process loops
         # run eagerly with strict sequential VRAM lifecycle and near-zero trace time).
@@ -798,6 +827,9 @@ class DirectHessianBuilder:
             )
             use_fast_einsum = sym and fold_bound_base is None and nsyst_need == nsyst
 
+            # Only full-sample calls can use support from the nominal tensor.
+            # Fold-specific slopes and normalizations may have wider support.
+            pack = use_fast_einsum and use_row_filter and log_normal
             if use_fast_einsum:
                 J_v = tf.einsum("bp,bps->bs", sv_bp, logk_term)
                 J_c = tf.einsum("bp,bps->bs", sc_bp, logk_term) if has_zv else None
@@ -805,6 +837,11 @@ class DirectHessianBuilder:
             if not gauss_newton or not use_fast_einsum:
                 need_hss_p = log_normal and not gauss_newton
                 for p in range(nproc):
+                    if pack and p in self.packed_processes:
+                        H_ss = packed_hessian.add_residual(
+                            H_ss, self.packed_processes[p], logk_term, a_bp, p
+                        )
+                        continue
                     acols = self.proc_active_cols[p]
                     arows = (
                         self.proc_active_rows[p]
@@ -949,7 +986,11 @@ class DirectHessianBuilder:
                             a_bp[:, p : p + 1] * l1_eff, axis=0
                         )
 
-            if has_zv:
+            if pack and self.packed_jacobian is not None:
+                H_ss = packed_hessian.add_jacobian(
+                    H_ss, self.packed_jacobian, J_v, J_c, w_vv_eff, w_vc_eff, w_cc_eff
+                )
+            elif has_zv:
                 H_ss = (
                     H_ss
                     + tf.matmul(
@@ -1823,7 +1864,11 @@ class ShardedDirectHessianBuilder:
         for shard in fitter.shards:
             with tf.device(shard.device):
                 self.shard_builders.append(
-                    DirectHessianBuilder(shard, bin_offset=shard.indata.start)
+                    DirectHessianBuilder(
+                        shard,
+                        bin_offset=shard.indata.start,
+                        parent=fitter,
+                    )
                 )
 
     def can_handle_current_state(self):
