@@ -614,7 +614,7 @@ class MultiDeviceFitter(Fitter):
         super().arm_regularizers()
         # Only the global term depends on the penalty. Re-trace it and the
         # combiners (also on removal), preserving local graphs and shard data.
-        if self.regularizers or self._global_has_penalty:
+        if self.regularizers or getattr(self, "_global_has_penalty", False):
             self._make_global_functions()
 
     def _unsharded(self, what, flag):
