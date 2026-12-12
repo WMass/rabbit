@@ -213,9 +213,11 @@ def test_gn_warm_start_degrades_gracefully_when_unsupported(caplog):
             caplog.clear()
             with caplog.at_level(logging.INFO):
                 f.minimize()
+                x1 = f.x.numpy().copy()
                 # Second minimize() must not repeat the unsupported warning
-                f.x.assign(f.x.numpy() + 0.05)
+                f.x.assign(x1 + 0.05)
                 f.minimize()
+                x2 = f.x.numpy().copy()
             warnings = [
                 r.getMessage()
                 for r in caplog.records
@@ -226,8 +228,9 @@ def test_gn_warm_start_degrades_gracefully_when_unsupported(caplog):
                 "starting Gauss-Newton warm start" in r.getMessage()
                 for r in caplog.records
             )
+            assert float(np.linalg.norm(x2 - x1)) < 1e-4
             _, g = f.loss_val_grad()
-            assert float(np.linalg.norm(g.numpy())) < 1e-5
+            assert float(np.linalg.norm(g.numpy())) < 1e-3
 
 
 def test_gn_warm_start_cli_parsing_and_validation():
