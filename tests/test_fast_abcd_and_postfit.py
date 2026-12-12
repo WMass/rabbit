@@ -195,6 +195,59 @@ def test_preconditioner_tf_transforms_scatter_free_matches_numpy():
     )
 
 
+def test_preconditioner_tf_transforms_overlapping_blocks_matches_numpy():
+    rng = np.random.default_rng(123)
+    n = 12
+    theta_ref = rng.normal(size=n)
+
+    M = rng.normal(size=(n, n))
+    H = M.T @ M + 2.0 * np.eye(n)
+    # Overlapping blocks as produced by --preconditionBlocks expressions when
+    # two --preconditionParams entries match shared parameters.
+    blocks = [
+        ("expr1", np.array([1, 3, 5])),
+        ("expr2", np.array([3, 5, 8])),
+        ("expr3", np.array([1])),
+    ]
+    pc = preconditioner.Preconditioner.from_hessian(H, theta_ref, blocks)
+    assert len(pc.blocks) == 3
+
+    v_np = rng.normal(size=n)
+    v_tf = tf.constant(v_np, dtype=tf.float64)
+
+    # Check both cached-L^-1 and triangular-solve (linv=None) paths.
+    for clear_linv in (False, True):
+        if clear_linv:
+            pc_case = preconditioner.Preconditioner(
+                theta_ref=pc.theta_ref,
+                blocks=[
+                    preconditioner.Block(
+                        b.idx, b.chol, b.cond_before, b.cond_after, b.label
+                    )
+                    for b in pc.blocks
+                ],
+            )
+            for b in pc_case.blocks:
+                b.linv = None
+        else:
+            pc_case = pc
+
+        apply_T, apply_TT = pc_case.tf_transforms()
+        fn_T = tf.function(apply_T)
+        fn_TT = tf.function(apply_TT)
+
+        got_T = np.asarray(fn_T(v_tf))
+        got_TT = np.asarray(fn_TT(v_tf))
+        assert got_T.shape == (n,)
+        assert got_TT.shape == (n,)
+        np.testing.assert_allclose(
+            got_T, pc_case._apply_T(v_np), rtol=1e-14, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            got_TT, pc_case._apply_TT(v_np), rtol=1e-14, atol=1e-14
+        )
+
+
 def test_stat_block_impacts_and_fast_global_impacts_match_reference(tmp_path):
     from tests.test_sparse_fit import make_options
 
