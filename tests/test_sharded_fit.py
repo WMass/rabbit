@@ -1067,3 +1067,24 @@ def test_lcurve_honours_the_needs_observables_contract():
         assert penalty.armed >= 1, "regularizer never armed; test is vacuous"
         curvature = np.asarray(curvature)
         assert np.all(np.isfinite(curvature)), f"curvature is not finite: {curvature}"
+
+
+def test_rearming_reuses_shards_and_refreshes_global_graphs(tmp_path):
+    f = _make_fitter(make_test_tensor(str(tmp_path)), ndevices=2)
+    f.set_nobs(f.indata.data_obs)
+    graphs = f._shard_graph_fns
+    tensors = [s.logk for s in f.shards]
+    v0, g0 = f.loss_val_grad()
+    for strength in (3.0, 7.0, 0.0):
+        f.regularizers = [_ParamOnlyPenalty(strength)] if strength else []
+        f.arm_regularizers()
+        assert f._shard_graph_fns is graphs
+        assert all(s.logk is x for s, x in zip(f.shards, tensors))
+        v, g = f.loss_val_grad()
+        np.testing.assert_allclose(v, f.loss_val())
+        if strength:
+            assert float(v) > float(v0)
+            assert not np.allclose(g, g0)
+        else:
+            np.testing.assert_allclose(v, v0)
+            np.testing.assert_allclose(g, g0)

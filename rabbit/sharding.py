@@ -441,10 +441,9 @@ class MultiDeviceFitter(Fitter):
             )
         # Drop the previous generation before allocating the next one. The
         # old shard tensors stay reachable through the old graph closures
-        # otherwise, so a rebuild -- arm_regularizers with a regularizer
-        # attached, deepcopy (the saturated-model path in save_hists), any
-        # re-init_fit_parms -- transiently doubles device memory on exactly
-        # the tensors this class exists to keep small.
+        # otherwise, so a rebuild -- deepcopy (the saturated-model path in
+        # save_hists) or any re-init_fit_parms -- transiently doubles device
+        # memory on exactly the tensors this class exists to keep small.
         if self.covarianceFit:
             raise NotImplementedError(
                 "Multi-device fits are not supported with --covarianceFit "
@@ -613,8 +612,10 @@ class MultiDeviceFitter(Fitter):
                 "on the regularizer."
             )
         super().arm_regularizers()
-        if len(self.regularizers):
-            self._make_tf_functions()
+        # Only the global term depends on the penalty. Re-trace it and the
+        # combiners (also on removal), preserving local graphs and shard data.
+        if self.regularizers or self._global_has_penalty:
+            self._make_global_functions()
 
     def _unsharded(self, what, flag):
         raise NotImplementedError(
@@ -856,8 +857,8 @@ class MultiDeviceFitter(Fitter):
         # Release the previous generation before _build_shards allocates the
         # next one, or both exist at once and device memory peaks at 2x on
         # exactly the tensors this class is for. Rebuilds happen on
-        # arm_regularizers with a regularizer attached, on deepcopy (the
-        # saturated-model path in save_hists) and on any re-init_fit_parms.
+        # deepcopy (the saturated-model path in save_hists) and on any
+        # re-init_fit_parms.
         #
         # Both steps are required. self._profile_beta holds a live reference to
         # the old shards until it is replaced at the end of this method, so the
@@ -942,6 +943,12 @@ class MultiDeviceFitter(Fitter):
 
         self._shard_graph_fns = [make_shard_fns(shard) for shard in self.shards]
 
+        self._make_global_functions()
+
+    def _make_global_functions(self):
+        """Refresh the global penalty graph and all callers that capture it."""
+        self._global_has_penalty = bool(self.regularizers)
+        jit = self.jit_compile
         gview = self._global_view
 
         def gnll_local(x):
