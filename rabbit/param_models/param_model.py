@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import itertools
 
@@ -91,6 +92,30 @@ class ParamModel:
         # # is in each parameter's OWN units, so submodel declarations compose
         # # as a vector rather than reducing to one value.
         # self.blind_additive_scale = # float or array (npoi,), default 1.0.
+
+    # Optional: an approximation of this model's OWN curvature that the
+    # minimiser may use (--minimizerParamModelCurvature approximate). True if
+    # approximate_curvature() changes anything for this model. Models whose
+    # second derivatives are cheap TF autodiff (every model in rabbit) have
+    # nothing to gain and keep the default.
+    has_curvature_approximation = False
+
+    def approximate_curvature(self):
+        """Context manager. Inside it, compute() keeps its exact value and its
+        exact first derivative; only its second derivative with respect to the
+        parameters may be approximated (dropped, replaced, or left exact), as
+        the model sees fit. The Fitter enters it around every minimisation and
+        nowhere else, so every Hessian read as a result (covariance, EDM,
+        impacts, histogram errors) stays exact.
+
+        Contract for an implementation: re-entrant (restore the previous state
+        on exit, also on an exception), and effective in functions that are
+        ALREADY traced, i.e. run-time state rather than a trace-time Python
+        flag -- fit() is entered many times per process (restarts, warm legs,
+        scan points, toys) and must not retrace. A model that implements it
+        sets has_curvature_approximation = True.
+        """
+        return contextlib.nullcontext()
 
     @property
     def nparams(self):
@@ -322,6 +347,23 @@ class CompositeParamModel(ParamModel):
                 groups.setdefault(k, []).extend(v)
         if groups:
             self.param_impact_groups = groups
+
+    @property
+    def has_curvature_approximation(self):
+        """True if any submodel offers a curvature approximation."""
+        return any(
+            getattr(m, "has_curvature_approximation", False) for m in self.param_models
+        )
+
+    @contextlib.contextmanager
+    def approximate_curvature(self):
+        """Enter the curvature approximation of every submodel that has one;
+        the others keep their exact curvature."""
+        with contextlib.ExitStack() as stack:
+            for m in self.param_models:
+                if getattr(m, "has_curvature_approximation", False):
+                    stack.enter_context(m.approximate_curvature())
+            yield
 
     def compute(self, param, full=False):
         poi_offset = 0

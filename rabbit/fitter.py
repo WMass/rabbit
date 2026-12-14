@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import math
 import time
 
@@ -50,6 +51,30 @@ logger = logging.child_logger(__name__)
 # what each mode does). Single source of truth for the CLI choices and the
 # contour_scan validation.
 CONTOUR_HESS_MODES = ("exact", "hvp", "frozen", "bfgs", "sr1")
+
+# --minimizerParamModelCurvature choices: "exact" (default), or "approximate":
+# param models that offer it (ParamModel.approximate_curvature) approximate
+# their own second derivatives while the minimiser iterates.
+PARAM_MODEL_CURVATURE_MODES = ("exact", "approximate")
+
+
+def _minimizer_curvature_scope(method):
+    """Run a minimisation method inside Fitter._curvature_scope().
+
+    Applied to the methods that iterate a minimiser (_fit_leg with its
+    preconditioner builds and restarts, _release_step, _minimize with the
+    --forceLinear step, contour_scan, contour_scan2D) and to nothing else, so
+    every Hessian read as a result -- covariance, EDM, impacts, histogram
+    errors -- is computed outside it and stays exact. Nested entries are
+    harmless: the param model's context restores its previous state on exit.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._curvature_scope():
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def make_fitter(indata, param_model, options, **kwargs):
@@ -242,6 +267,18 @@ class Fitter:
             options, "preconditionBlockThreshold", 0.1
         )
         self.max_restarts = getattr(options, "maxRestarts", -1)
+        # --minimizerParamModelCurvature: what curvature of the param model the
+        # minimiser uses (see _curvature_scope); checked against the param
+        # model in init_fit_parms
+        self.minimizer_param_model_curvature = getattr(
+            options, "minimizerParamModelCurvature", "exact"
+        )
+        if self.minimizer_param_model_curvature not in PARAM_MODEL_CURVATURE_MODES:
+            raise ValueError(
+                "minimizerParamModelCurvature must be one of "
+                f"{PARAM_MODEL_CURVATURE_MODES}; got "
+                f"{self.minimizer_param_model_curvature!r}"
+            )
         self.precondition_ridge = getattr(options, "preconditionRidge", 1e-8)
         # jitCompile accepts "auto" (the default), "on", or "off".
         # True / False from programmatic callers are accepted as
@@ -552,6 +589,7 @@ class Fitter:
         freeze_parameters=[],
     ):
         self.param_model = param_model
+        self._check_param_model_curvature()
 
         # Param-model scaling of the systematic variations for the
         # yield-computation hot path; see _init_logk_scaled.
@@ -5919,6 +5957,35 @@ class Fitter:
     #: release rounds (release step + warm leg) before the last-resort leg
     WARM_RELEASE_ROUNDS = 3
 
+    def _check_param_model_curvature(self):
+        """--minimizerParamModelCurvature approximate needs a param model that
+        offers an approximation; otherwise it would be a silent no-op, and two
+        fits differing only by the option would look like a comparison of two
+        curvatures when they are not. Raised at set-up, before any fit time."""
+        if self.minimizer_param_model_curvature != "approximate":
+            return
+        if getattr(self.param_model, "has_curvature_approximation", False):
+            return
+        models = getattr(self.param_model, "param_models", None)
+        what = (
+            f"CompositeParamModel[{', '.join(type(m).__name__ for m in models)}]"
+            if models is not None
+            else type(self.param_model).__name__
+        )
+        raise ValueError(
+            "--minimizerParamModelCurvature approximate has no effect: no param "
+            f"model in {what} offers a curvature approximation "
+            "(ParamModel.approximate_curvature). Drop the option."
+        )
+
+    def _curvature_scope(self):
+        """The param model's approximate_curvature() under
+        --minimizerParamModelCurvature approximate, else a no-op context.
+        Entered only by the minimisation methods (_minimizer_curvature_scope)."""
+        if self.minimizer_param_model_curvature == "approximate":
+            return self.param_model.approximate_curvature()
+        return contextlib.nullcontext()
+
     def fit(self, warm_start=False):
         """Minimise from the current self.x.
 
@@ -5998,6 +6065,7 @@ class Fitter:
         self._warm_start_info = info
         return callback
 
+    @_minimizer_curvature_scope
     def _release_step(self, max_halvings=40):
         """Move self.x off the --constraints faces whose multiplier says the
         loss wants them released, holding the binding ones; True if moved.
@@ -6050,6 +6118,7 @@ class Fitter:
         self.x.assign(x0)
         return False
 
+    @_minimizer_curvature_scope
     def _fit_leg(self, tc_start="cold", first_leg=True):
         """One minimisation from self.x. tc_start (trust-constr + --constraints
         only): "cold" = scipy's interior-point start with rabbit's
@@ -6114,13 +6183,21 @@ class Fitter:
 
             return pc.hessp_to_internal(np.asarray(pval, dtype=np.float64), hvp)
 
+        # the minimiser's Hessian is not the loss Hessian under
+        # --minimizerParamModelCurvature approximate: say so in the printout
+        curv = (
+            " (minimiser curvature: approximate)"
+            if self.minimizer_param_model_curvature == "approximate"
+            else ""
+        )
+
         def log_diagnostics(grad, hess):
             # on the floating block: a frozen parameter's zero row and column
             # make the full Hessian singular, and the solve in edmval would
             # raise and end the fit at its start point
             grad, hess = floating.restrict(grad), floating.restrict_hess(hess)
-            logger.info(f"  - Condition number: {tfh.cond_number(hess)}")
-            logger.info(f"  - edmval: {tfh.edmval(grad, hess)}")
+            logger.info(f"  - Condition number{curv}: {tfh.cond_number(hess)}")
+            logger.info(f"  - edmval{curv}: {tfh.edmval(grad, hess)}")
 
         def scipy_hess(yval):
             pc = pc_cell[0]
@@ -6558,6 +6635,9 @@ class Fitter:
         restarts = getattr(res, "restarts", None)
         if restarts is not None:
             out["restarts"] = int(restarts)
+        # the curvature the minimiser used for the param model
+        # (--minimizerParamModelCurvature); every result Hessian is exact
+        out["param_model_curvature"] = self.minimizer_param_model_curvature
         # Constrained runs: at an active constraint grad f is balanced by the
         # constraint forces, so EDM says nothing. scipy's own test is
         #     optimality < gtol and constr_violation < gtol  ->  status 1
@@ -6645,6 +6725,7 @@ class Fitter:
             logger.debug(f"ordinary-likelihood minimum (warm start): {self.x.numpy()}")
         return self._minimize(warm_start=warm_start)
 
+    @_minimizer_curvature_scope
     def _minimize(self, warm_start=False):
         if self.is_linear and len(self.constraints):
             if self.force_linear:
@@ -7050,6 +7131,7 @@ class Fitter:
 
         return x_scans, y_scans, dnlls
 
+    @_minimizer_curvature_scope
     def contour_scan(
         self,
         param,
@@ -7305,6 +7387,7 @@ class Fitter:
 
         return intervals, params_values
 
+    @_minimizer_curvature_scope
     def contour_scan2D(self, param_tuple, nll_min, cl=1, n_points=16):
         # Not yet working
         def scipy_loss(xval):

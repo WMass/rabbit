@@ -612,6 +612,29 @@ def common_parser():
         "fit; 'off': never (the behaviour before this option).",
     )
     parser.add_argument(
+        "--minimizerParamModelCurvature",
+        choices=["exact", "approximate"],
+        default="exact",
+        help="Curvature of the param model's own output that the minimizer "
+        "uses. 'exact' (default): the full Hessian. 'approximate': every param "
+        "model that offers a curvature approximation "
+        "(ParamModel.approximate_curvature) uses it while a minimization "
+        "iterates -- each fit leg with its preconditioner builds and restarts, "
+        "the warm-start release step, the --forceLinear step, the contour "
+        "scans -- and is exact everywhere else: the gradient, the stopping "
+        "test and every Hessian read as a result (covariance, EDM, impacts, "
+        "histogram errors, the saturated test's end point) stay exact. Only the "
+        "term sum_k dL/dy_k d2y_k/dp2 of the models that opt in is changed, "
+        "where y is the model's output; the curvature of everything else, "
+        "systematics and other param models included, is untouched. This is "
+        "not the Fisher matrix of --preconditionFrom gaussnewton or "
+        "--covMode fisher. It makes a minimization cheaper where the model's "
+        "second derivatives are expensive, but it changes the path, so a cold "
+        "fit can end at a different (true) local minimum than with 'exact'; "
+        "the result's minimizer_status records the setting. An error if no "
+        "param model of the fit offers an approximation.",
+    )
+    parser.add_argument(
         "--forceLinear",
         default=False,
         action="store_true",
