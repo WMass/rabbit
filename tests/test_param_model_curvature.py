@@ -450,6 +450,52 @@ def test_results_are_exact(indata):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(r))
 
 
+def _square_arrays(f):
+    """The fitter's attributes holding an (npar, npar) array (a Hessian-sized
+    matrix), by name, as numpy."""
+    n = len(f.parms)
+    out = {}
+    for k, v in vars(f).items():
+        if isinstance(v, (tf.Tensor, tf.Variable)):
+            v = v.numpy()
+        if isinstance(v, np.ndarray) and v.shape == (n, n):
+            out[k] = np.array(v)
+    return out
+
+
+# Attributes a minimiser could leave behind for a post-fit to reuse. None
+# exists on rabbit main today; a pending change caches the final dense
+# minimiser Hessian for the post-fit covariance (_cached_fit_hess), and
+# another drops its stage-1 Hessian (_final_hess_state) for this reason. A
+# minimisation under approximate curvature must never populate such a cache:
+# the post-fit would silently read an approximate Hessian. Add new names here.
+MINIMISER_HESSIAN_CACHES = ("_cached_fit_hess", "_final_hess_state")
+
+
+@pytest.mark.parametrize("method", ["trust-exact", "tf-trust-exact"])
+def test_no_minimiser_hessian_survives_the_minimisation(indata, method):
+    """No Hessian computed inside the scope is kept on the Fitter: no known
+    cache is set, and no Hessian-sized matrix attribute is created or changed
+    by an approximate minimisation (dense-Hessian minimiser, preconditioner,
+    --diagnostics: every place a dense approximate Hessian is built)."""
+    f = make_fitter(
+        indata,
+        minimizerMethod=method,
+        minimizerParamModelCurvature="approximate",
+        precondition=True,
+        diagnostics=True,
+    )
+    before = _square_arrays(f)
+    f.minimize()
+    for name in MINIMISER_HESSIAN_CACHES:
+        assert getattr(f, name, None) is None, name
+    after = _square_arrays(f)
+    touched = [
+        k for k in after if k not in before or not np.array_equal(after[k], before[k])
+    ]
+    assert not touched, touched
+
+
 # ------------------------------------------------------- end to end, rabbit_fit
 
 
