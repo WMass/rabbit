@@ -76,6 +76,32 @@ def fit_toy(filename, outdir, *args):
     return f
 
 
+def _fold_fitter(fn, tmp_path, *extra):
+    """The Fitter `rabbit_fit.py fn -t 0 --mcStatDebias kfold *extra` builds, at
+    its default point with the data set (not minimized)."""
+    options = (
+        _driver()
+        .make_parser()
+        .parse_args(
+            [str(fn), "-o", str(tmp_path), "-t", "0", "--mcStatDebias", "kfold"]
+            + list(extra)
+        )
+    )
+    indata = inputdata.FitInputData(str(fn), None)
+    pm = ph.load_models([["Mu"]], indata, **vars(options))
+    f = fitter.Fitter(indata, pm, options, do_blinding=False)
+    f.defaultassign()
+    f.set_nobs(indata.data_obs)
+    return f
+
+
+def _set_param(f, name, value):
+    names = [p.decode() if isinstance(p, bytes) else str(p) for p in f.parms]
+    x = f.x.numpy()
+    x[names.index(name)] = value
+    f.x.assign(x)
+
+
 def sigma(cov, direction=DDIF):
     return float(np.sqrt(direction @ np.asarray(cov) @ direction))
 
@@ -182,6 +208,47 @@ def _fisher(T, V):
 # ---------------------------------------------------------------------------
 
 SMALL_NBINS = 60
+
+
+def make_folded_syst_toy(
+    path,
+    k=2,
+    sparse=False,
+    split=True,
+    systematic_type="log_normal",
+    nbins=50,
+    nominal_range=(800.0, 1200.0),
+    seed=7,
+):
+    """One folded signal process 'sig' (k folds) with a 'tilt' systematic whose
+    up-variation reweights each fold's OWN events, so its logk carries fold-
+    specific MC noise.
+
+    split=True adds the systematic with fold_axis (split logk per fold);
+    split=False adds the summed up template without folds (shared logk).
+    Asimov data = the smooth nominal. Returns the filename.
+    """
+    rng = np.random.default_rng(seed)
+    nom = np.linspace(*nominal_range, nbins)
+    folds = split_into_folds(rng, rng.poisson(nom), k)
+    w = 1.0 + 0.15 * (np.linspace(0.0, 1.0, nbins) - 0.5)
+    upfolds = np.stack([rng.poisson(np.maximum(folds[i] * w, 0.0)) for i in range(k)])
+    ax = hist.axis.Regular(nbins, 0.0, 1.0, name="x")
+    tw = TensorWriter(sparse=sparse, systematic_type=systematic_type)
+    tw.add_channel([ax], "ch0")
+    tw.add_data(_hist1d(ax, nom), "ch0")
+    tw.add_process(_fold_hist(ax, folds), "sig", "ch0", signal=True, fold_axis="mcfold")
+    if split:
+        tw.add_systematic(
+            _fold_hist(ax, upfolds), "tilt", "sig", "ch0", fold_axis="mcfold"
+        )
+    else:
+        tw.add_systematic(_hist1d(ax, upfolds.sum(0)), "tilt", "sig", "ch0")
+    name = (
+        f"toy_{'split' if split else 'shared'}logk_k{k}_nb{nbins}_s{seed}_"
+        f"{'sp' if sparse else 'de'}_{systematic_type}.hdf5"
+    )
+    return _write(tw, path, name)
 
 
 def make_small_fold_toy(

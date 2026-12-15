@@ -170,17 +170,26 @@ def test_observed_chisq_fit_without_data_variances_is_unchanged(
     np.testing.assert_allclose(var, var_pois, rtol=1e-6, atol=1e-12)
 
 
-def record_chisq_variances(monkeypatch):
-    """[(values, varnobs)] of every Fitter.set_nobs from here on."""
-    calls = []
-    set_nobs = fitter.Fitter.set_nobs
+def record_limit_variances(monkeypatch):
+    """Record the inputs at minimization and at the fitted-point covariance."""
+    minimize = fitter.Fitter.minimize
+    driver = _driver("rabbit_limit")
+    covariance = driver._postfit_cov
+    fits, covariances = [], []
 
-    def recording_set_nobs(self, values, variances=None):
-        set_nobs(self, values, variances)
-        calls.append((np.asarray(values).copy(), self.varnobs.numpy().copy()))
+    def record_minimize(self, *args, **kwargs):
+        fits.append(
+            (b"sig" in self.frozen_params, self.nobs.numpy(), self.varnobs.numpy())
+        )
+        return minimize(self, *args, **kwargs)
 
-    monkeypatch.setattr(fitter.Fitter, "set_nobs", recording_set_nobs)
-    return calls
+    def record_covariance(f):
+        covariances.append((f.nobs.numpy(), f.varnobs.numpy()))
+        return covariance(f)
+
+    monkeypatch.setattr(fitter.Fitter, "minimize", record_minimize)
+    monkeypatch.setattr(driver, "_postfit_cov", record_covariance)
+    return fits, covariances
 
 
 def run_limit(monkeypatch, filename, outdir, *extra):
@@ -201,23 +210,28 @@ def run_limit(monkeypatch, filename, outdir, *extra):
 
 
 @DATA_VARIANCE
+@pytest.mark.parametrize("weighted", [True, False], ids=["stored-var", "poisson"])
 def test_limit_fits_to_the_data_use_the_data_variances(
-    variance_option, tmp_path, monkeypatch
+    variance_option, weighted, tmp_path, monkeypatch
 ):
-    """rabbit_limit.py sets the observed data twice: for the background-only
-    fit and again for the unconditional fit after the Asimov dataset. Both
-    times the chi2 variances must be the input's."""
-    filename = _make_tensor(tmp_path, weighted=True)
+    """Use the stored measurement variance in the data and null Asimov fits.
+    Without a stored variance, each dataset supplies its own Poisson variance."""
+    filename = _make_tensor(tmp_path, weighted=weighted)
     indata = inputdata.FitInputData(str(filename))
     data = indata.data_obs.numpy()
+    data_var = indata.data_var.numpy() if weighted else data
 
-    calls = record_chisq_variances(monkeypatch)
+    fits, covariances = record_limit_variances(monkeypatch)
     run_limit(monkeypatch, filename, tmp_path / "limit", *variance_option)
 
-    to_data = [varnobs for values, varnobs in calls if np.array_equal(values, data)]
-    assert len(to_data) >= 2, f"expected 2 fits to the data, got {len(to_data)}"
-    for varnobs in to_data:
-        np.testing.assert_array_equal(varnobs, indata.data_var.numpy())
+    to_data = [(frozen, var) for frozen, n, var in fits if np.array_equal(n, data)]
+    assert {frozen for frozen, _ in to_data} == {False, True}
+    for _, var in to_data:
+        np.testing.assert_array_equal(var, data_var)
+    null = [(n, var) for n, var in covariances if not np.array_equal(n, data)]
+    assert null
+    for n, var in null:
+        np.testing.assert_array_equal(var, data_var if weighted else n)
 
 
 def test_chisq_refuses_nonpositive_data_variances(tmp_path):
