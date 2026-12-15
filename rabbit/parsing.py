@@ -453,6 +453,14 @@ def common_parser():
         "it has to fit. Set 1 for the sequential loop.",
     )
     parser.add_argument(
+        "--noDirectHessian",
+        action="store_true",
+        default=False,
+        help="Disable the direct analytical Hessian / Fisher / meat path and "
+        "always assemble dense Hessians via autodiff (tape.jacobian or "
+        "--hvpBatch).",
+    )
+    parser.add_argument(
         "--hvpMethod",
         default="revrev",
         type=str,
