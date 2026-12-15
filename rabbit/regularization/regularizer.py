@@ -20,9 +20,13 @@ class Regularizer:
     #: multi-device support.
     needs_observables = True
 
-    def __init__(self, mapping, dtype):
+    def __init__(self, mapping, dtype, indata=None, **kwargs):
         """
-        Initialize the regularization depending on the mapping
+        Initialize the regularization depending on the mapping.
+
+        ``indata`` is passed when the regularizer constructor accepts it (or
+        ``**kwargs``), along with any ``key=value`` options supplied on the
+        command line.
         """
 
     def set_expectations(self, initial_params, initial_observables, parms=None):
