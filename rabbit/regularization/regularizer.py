@@ -42,6 +42,19 @@ class Regularizer:
         ``observables`` is None when ``needs_observables`` is False, so that a
         regularizer which declares it does not need them cannot quietly start
         using them (it would raise rather than read a truncated vector).
+
+        Optional analytical Hessian hook (for ``needs_observables = False``):
+        subclasses may additionally implement::
+
+            compute_nll_penalty_hessian(self, params, n_out=None)
+
+        where ``n_out`` is accepted by keyword (not positional-only). When
+        present, the direct analytical Hessian builder calls it with the
+        physical parameter vector ``fitter.get_x()`` and expects the dense
+        ``[n_out, n_out]`` (or ``[len(params), len(params)]`` when ``n_out`` is
+        None) Hessian of ``compute_nll_penalty`` *without* the outer
+        ``exp(2 * tau)`` scale factor; the caller multiplies by
+        ``exp(2 * tau)`` and masks frozen parameter rows and columns afterwards.
         """
         return 0
 
