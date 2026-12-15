@@ -132,6 +132,26 @@ For example:
 rabbit_fit.py test_tensor.hdf5 -o results/fitresult.hdf5 -t 0 --doImpacts --globalImpacts --saveHists --computeHistErrors
 ```
 
+### Packing the direct Hessian
+
+For large binned fits using `--minimizerMethod tf-trust-exact`, try
+`--hessianPacking compact` to omit structurally zero rows and columns
+in the systematic Hessian products. Use `--hessianPacking channel` to
+also consider separate products for channels with different systematic
+support. This can help simultaneous fits where some processes or nuisance
+parameters only affect a subset of the channels.
+
+Packing applies to full-sample direct Hessians with symmetric log-normal
+systematics, including the Gauss-Newton warm start. Each shard needs at
+least 4096 bins and 1024 systematics. The planner retains dense products
+when packing would save little work. Fold-specific terms keep their
+existing implementation.
+
+The likelihood and gradient are unchanged. Floating-point summation order
+can change the trust-region steps or even the minimum reached in a
+nonconvex fit. Compare the final NLL, EDM, parameters and uncertainties
+against the default `--hessianPacking off` on representative inputs.
+
 ### Significance
 `--significance` tests each POI against 0, the background-only hypothesis for a POI that scales a signal: it refits with the POI fixed at 0 and every other parameter profiled, the other POIs included (combine fixes them unless `--floatOtherPOIs 1`), and computes $q_0 = 2(\mathrm{NLL}(0) - \mathrm{NLL}_\mathrm{min})$, one-sided ($q_0 = 0$ for a best fit at or below 0), $Z = \sqrt{q_0}$ and $p_0 = \Phi(-Z)$. Give POI names to test only those. With `-t -1` it is the expected significance for the signal set by `--expectSignal`; with toys, each toy gets its own. A fit to data needs the POI unblinded with `--unblind`; the expected significance alone (`-t -1`) does not. The results are stored as `results["significance"][<POI>]`, a dict with `q0`, `Z`, `p0` and `poi_hat`:
 ```bash

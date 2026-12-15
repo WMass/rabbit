@@ -250,11 +250,39 @@ class ShardParamModel:
         self._inner = inner
         self._start = int(start)
         self._stop = int(stop)
+        # If the inner model modifies only a subset of bins (e.g. ABCD models)
+        # and none of its active non-full bins overlap [start, stop), every bin
+        # in this shard has rnorm == 1.0 identically. Short-circuiting skips
+        # redundant full-tensor construction and backward passes on non-ABCD shards.
+        self._is_identity_nonfull = False
+        col_plans = getattr(inner, "_column_plan", None)
+        if col_plans is not None and col_plans.get(False) is not None:
+            overlaps = any(
+                ch_start < self._stop and ch_stop > self._start
+                for ch_start, ch_stop, *_ in col_plans[False]
+            )
+            self._is_identity_nonfull = not overlaps
+        elif (
+            getattr(inner, "_idx", None) is not None
+            and getattr(inner, "_active_nonfull", None) is not None
+        ):
+            overlaps = False
+            for reg, active in inner._active_nonfull.items():
+                if active and any(
+                    self._start <= b < self._stop for b, _ in inner._idx[reg]
+                ):
+                    overlaps = True
+                    break
+            self._is_identity_nonfull = not overlaps
 
     def compute(self, param, full=False):
+        if not full and self._is_identity_nonfull:
+            return tf.ones([1, 1], dtype=param.dtype)
         return self._shard_rows(self._inner.compute(param, full))
 
     def compute_batched(self, params, full=False):
+        if not full and self._is_identity_nonfull:
+            return tf.ones([1, 1, 1], dtype=params.dtype)
         return self._shard_rows(compute_batched(self._inner, params, full))
 
     def _shard_rows(self, rnorm):
@@ -335,6 +363,7 @@ class MultiDeviceFitter(Fitter):
         # shard's logk, so it is dynamic machinery like the rest: stripped
         # on __deepcopy__ and dropped before a rebuild.
         "_profile_beta",
+        "_direct_hessian_builder",
     }
 
     def __init__(self, indata, param_model, options, **kwargs):
@@ -411,10 +440,9 @@ class MultiDeviceFitter(Fitter):
             )
         # Drop the previous generation before allocating the next one. The
         # old shard tensors stay reachable through the old graph closures
-        # otherwise, so a rebuild -- arm_regularizers with a regularizer
-        # attached, deepcopy (the saturated-model path in save_hists), any
-        # re-init_fit_parms -- transiently doubles device memory on exactly
-        # the tensors this class exists to keep small.
+        # otherwise, so a rebuild -- deepcopy (the saturated-model path in
+        # save_hists) or any re-init_fit_parms -- transiently doubles device
+        # memory on exactly the tensors this class exists to keep small.
         if self.covarianceFit:
             raise NotImplementedError(
                 "Multi-device fits are not supported with --covarianceFit "
@@ -583,8 +611,10 @@ class MultiDeviceFitter(Fitter):
                 "on the regularizer."
             )
         super().arm_regularizers()
-        if len(self.regularizers):
-            self._make_tf_functions()
+        # Only the global term depends on the penalty. Re-trace it and the
+        # combiners (also on removal), preserving local graphs and shard data.
+        if self.regularizers or getattr(self, "_global_has_penalty", False):
+            self._make_global_functions()
 
     def _unsharded(self, what, flag):
         raise NotImplementedError(
@@ -610,6 +640,12 @@ class MultiDeviceFitter(Fitter):
     # silently running the all-bins single-device graph.
     def fisher_curvature(self, *args, **kwargs):
         self._unsharded("The Gauss-Newton covariance", "--covMode fisher")
+
+    def fisher_curvature_full(self, *args, **kwargs):
+        self._unsharded("The Gauss-Newton covariance", "--covMode fisher")
+
+    def hess_meat(self, *args, **kwargs):
+        self._unsharded("MC-stat de-biasing", "--mcStatDebias")
 
     def cov_twohalf_sandwich(self, *args, **kwargs):
         self._unsharded("MC-stat de-biasing", "--mcStatDebias kfold")
@@ -665,17 +701,26 @@ class MultiDeviceFitter(Fitter):
             "The beta-space EDM diagnostic", "--diagnostics with bin-by-bin stat"
         )
 
-    def impacts_parms(self, *args, **kwargs):
-        """Per-nuisance impacts. Refused only when bin-by-bin stat is on.
+    def _get_direct_hessian(self):
+        """Return a cached ShardedDirectHessianBuilder if the model is supported."""
+        from rabbit.direct_hessian import (
+            ShardedDirectHessianBuilder,
+            can_use_direct_hessian,
+        )
 
-        With BBB enabled the base implementation needs a second Hessian at
-        profile=False to split out the stat-only covariance, and the sharded
-        loss_val_grad_hess supports profile=True only. With BBB off that
-        branch is skipped and the sharded path works, so this must not be a
-        blanket refusal -- --doImpacts --nDevices N --noBinByBinStat is a
-        working combination.
+        if not can_use_direct_hessian(self):
+            return None
+        builder = self.__dict__.get("_direct_hessian_builder")
+        if builder is None:
+            builder = ShardedDirectHessianBuilder(self)
+            self._direct_hessian_builder = builder
+        return builder
+
+    def impacts_parms(self, *args, **kwargs):
+        """Per-nuisance impacts. Refused only when bin-by-bin stat is on
+        and the direct analytical sharded Hessian is unavailable.
         """
-        if self.bbstat.enabled:
+        if self.bbstat.enabled and self._get_direct_hessian() is None:
             self._unsharded(
                 "Impacts with bin-by-bin statistical uncertainties",
                 "--doImpacts without --noBinByBinStat",
@@ -771,6 +816,19 @@ class MultiDeviceFitter(Fitter):
         with tf.device("/CPU:0"):
             return super()._dxdvars(*args, **kwargs)
 
+    def _sync_shard_bbstat(self):
+        """Mirror fitter-level bbstat beta and beta0 variables into each shard."""
+        if not self.bbstat.enabled:
+            return
+        for shard in self.shards:
+            a, b = shard.indata.start, shard.indata.stop
+            shard.bbstat.beta.assign(self.bbstat.beta[a:b])
+            shard.bbstat.beta0.assign(self.bbstat.beta0[a:b])
+
+    def defaultassign(self):
+        super().defaultassign()
+        self._sync_shard_bbstat()
+
     def set_nobs(self, values, variances=None):
         super().set_nobs(values, variances)
         nobssafe = tf.where(values == 0.0, tf.constant(1.0, dtype=values.dtype), values)
@@ -798,8 +856,8 @@ class MultiDeviceFitter(Fitter):
         # Release the previous generation before _build_shards allocates the
         # next one, or both exist at once and device memory peaks at 2x on
         # exactly the tensors this class is for. Rebuilds happen on
-        # arm_regularizers with a regularizer attached, on deepcopy (the
-        # saturated-model path in save_hists) and on any re-init_fit_parms.
+        # deepcopy (the saturated-model path in save_hists) and on any
+        # re-init_fit_parms.
         #
         # Both steps are required. self._profile_beta holds a live reference to
         # the old shards until it is replaced at the end of this method, so the
@@ -826,10 +884,10 @@ class MultiDeviceFitter(Fitter):
                     for _k, _name in enumerate(_BLINDING_OFFSET_ATTRS, start=1):
                         setattr(shard.blinding, _name, aux[_k])
 
-            def nll_local(x, aux):
+            def nll_local(x, aux, profile=True):
                 _pin(x, aux)
                 nexp, _, beta = shard._compute_yields_with_beta(
-                    profile=True, compute_norm=False, full=False
+                    profile=profile, compute_norm=False, full=False
                 )
                 ln = shard._compute_ln(nexp[: shard.indata.nbins], full_nll=False)
                 lbeta = shard._compute_lbeta(beta, full_nll=False)
@@ -838,7 +896,14 @@ class MultiDeviceFitter(Fitter):
             def vg(x, aux):
                 with tf.GradientTape() as t:
                     t.watch(x)
-                    v = nll_local(x, aux)
+                    v = nll_local(x, aux, profile=True)
+                g = t.gradient(v, x, unconnected_gradients=tf.UnconnectedGradients.ZERO)
+                return v, g
+
+            def vg_noprofile(x, aux):
+                with tf.GradientTape() as t:
+                    t.watch(x)
+                    v = nll_local(x, aux, profile=False)
                 g = t.gradient(v, x, unconnected_gradients=tf.UnconnectedGradients.ZERO)
                 return v, g
 
@@ -872,10 +937,17 @@ class MultiDeviceFitter(Fitter):
                 tf.function(vg, jit_compile=jit),
                 tf.function(vgp, jit_compile=jit),
                 tf.function(beta_local, jit_compile=jit),
+                tf.function(vg_noprofile, jit_compile=jit),
             )
 
         self._shard_graph_fns = [make_shard_fns(shard) for shard in self.shards]
 
+        self._make_global_functions()
+
+    def _make_global_functions(self):
+        """Refresh the global penalty graph and all callers that capture it."""
+        self._global_has_penalty = bool(self.regularizers)
+        jit = self.jit_compile
         gview = self._global_view
 
         def gnll_local(x):
@@ -961,13 +1033,13 @@ class MultiDeviceFitter(Fitter):
                 parts.append(self._global_graph_fns[0](tf.identity(x0)))
             return tf.add_n(parts)
 
-        def _loss_val_grad():
+        def _loss_val_grad(fn_idx=1):
             x0 = tf.identity(self.x)
             aux = _read_aux()
             vs, gs = [], []
             for shard, fns in zip(self.shards, self._shard_graph_fns):
                 with tf.device(shard.device):
-                    v, g = fns[1](tf.identity(x0), _to_device(aux))
+                    v, g = fns[fn_idx](tf.identity(x0), _to_device(aux))
                 vs.append(v)
                 gs.append(g)
             with tf.device(self.shards[0].device):
@@ -1046,7 +1118,8 @@ class MultiDeviceFitter(Fitter):
             self.bbstat.beta.assign(full)
 
         self.loss_val = tf.function(_loss_val)
-        self.loss_val_grad = tf.function(_loss_val_grad)
+        self.loss_val_grad = tf.function(lambda: _loss_val_grad(1))
+        _loss_val_grad_noprofile = tf.function(lambda: _loss_val_grad(4))
         self.loss_val_grad_hessp_revrev = tf.function(_loss_val_grad_hessp)
         if self.hvp_method == "fwdrev":
             logger.warning(
@@ -1060,15 +1133,29 @@ class MultiDeviceFitter(Fitter):
         def _loss_val_grad_hess_hvp(profile=True):
             """Value, gradient and dense Hessian for the sharded fit.
 
-            The Hessian comes from batched HVP columns rather than the sharded
-            jacobian. The jacobian path vectorises over every parameter inside
-            each shard and needs ~70 GB on its device for a 6538-parameter
-            model, so it cannot run at all here -- and it is what the postfit
-            covariance calls, meaning the failure would land at the *end* of a
-            multi-hour fit. The HVPs are the same ones the minimiser uses every
-            iteration, so they stay distributed and cost one [k, npar] batch of
-            memory.
+            Uses the parallel per-shard analytical Hessian builder when
+            available (O(1) BLAS DGEMMs per shard in parallel instead of
+            O(npar) batched HVPs), falling back to sharded batched HVPs for
+            unsupported models.
             """
+            cached = self.__dict__.get("_cached_fit_hess")
+            if cached is not None:
+                tag, val_c, grad_c, hess_c = cached
+                if tag == self._hess_cache_tag(profile):
+                    self._cached_fit_hess = None
+                    return val_c, grad_c, hess_c
+                self._cached_fit_hess = None
+            dh = self._get_direct_hessian()
+            if dh is not None:
+                if not profile and self.bbstat.enabled:
+                    self._sync_shard_bbstat()
+                val, grad = (
+                    self.loss_val_grad()
+                    if profile or not self.bbstat.enabled
+                    else _loss_val_grad_noprofile()
+                )
+                hess = dh.hessian(profile=profile)
+                return val, grad, hess
             if not profile:
                 raise NotImplementedError(
                     "profile=False Hessians are not supported in multi-device "
