@@ -445,6 +445,10 @@ def compute_external_nll(terms, x, dtype, full_nll=False):
     total = tf.fill(tf.shape(x)[1:], tf.constant(offset, dtype=dtype))
     for term in terms:
         x_sub = tf.gather(x, term["indices"])  # [k, B]
+        if "center" in term:
+            # Asimov auxiliary: evaluate its quadratic in displacements to
+            # avoid cancellation of large linear and constant terms.
+            x_sub = x_sub - term["center"][:, None]
         if term["grad"] is not None:
             total = total + tf.reduce_sum(term["grad"][:, None] * x_sub, axis=0)
         if term["hess_dense"] is not None:

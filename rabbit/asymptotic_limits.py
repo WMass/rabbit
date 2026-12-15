@@ -1,223 +1,163 @@
-import numpy as np
-import scipy.optimize
-import tensorflow as tf
-from scipy.optimize import root
-from wums import logging
+"""Asymptotic CLs limits for a scalar parameter or mapping."""
 
-from rabbit import tfhelpers as tfh
+from functools import lru_cache
+
+import numpy as np
+from scipy.optimize import brentq
+from scipy.special import log_ndtr, ndtri
+from wums import logging
 
 logger = logging.child_logger(__name__)
 
 
-@tf.function
-def limit_constraint(f):
-    val = f()
-    return val
+def _log_cls(qmu, q_asimov):
+    """Log CLs for the bounded one-sided profile statistic (CCGV, Eq. 16)."""
+    sqrt_qa = np.sqrt(q_asimov)
+    if qmu > q_asimov:
+        if sqrt_qa == 0:
+            raise ValueError("Background Asimov profile has zero sensitivity")
+        # In the downward-fluctuation branch, the reference likelihood is
+        # evaluated at the physical boundary. Both tails change accordingly.
+        z = (qmu + q_asimov) / (2 * sqrt_qa)
+    else:
+        z = np.sqrt(qmu)
+    return log_ndtr(-z) - log_ndtr(sqrt_qa - z)
 
 
-@tf.function
-def limit_constraint_val_grad(fitter, fitter_asimov, f):
-    with tf.GradientTape() as t:
-        t.watch([fitter.x, fitter_asimov.x])
-        val = f()
-    grad = t.gradient(val, [fitter.x, fitter_asimov.x])
-    grad = tf.concat(grad, 0)
+def _upper_crossing(residual, lower, sigma, r_init=None):
+    """Bracket the upper crossing, using the uncertainty to scale the search."""
+    if not np.all(np.isfinite([lower, sigma])) or sigma <= 0:
+        raise ValueError("Expected finite best fits and a positive uncertainty")
 
-    return val, grad
+    @lru_cache(maxsize=None)
+    def scaled_residual(step):
+        value = residual(lower + step * sigma)
+        if not np.isfinite(value):
+            raise ValueError("Non-finite profile test statistic during CLs inversion")
+        return value
+
+    if scaled_residual(0.0) <= 0:
+        return lower
+    upper = 2.0
+    if r_init is not None and np.isfinite(r_init) and r_init > lower:
+        upper = (r_init - lower) / sigma
+    for _ in range(50):
+        if scaled_residual(upper) <= 0:
+            return lower + sigma * brentq(scaled_residual, 0.0, upper, xtol=1e-7)
+        upper *= 2.0
+    raise RuntimeError("Could not bracket the upper CLs limit")
+
+
+def _validate_threshold(cl_s):
+    if not 0 < cl_s < 1:
+        raise ValueError("CLs threshold must be between zero and one")
+
+
+def _validate_factors(*factors):
+    if not np.all(np.isfinite(factors)) or min(factors) <= 0:
+        raise ValueError("Profile calibration factors must be finite and positive")
+
+
+def _profile_q(fitter, nll_min, param, mu, mapping, factor):
+    nll = fitter.profiled_nll_at_poi(param, mu, mapping=mapping)
+    difference = nll - nll_min
+    if difference < -1e-4:
+        raise ValueError(
+            f"Conditional NLL below the reference minimum for {param} at {mu}"
+        )
+    return factor * np.maximum(0.0, 2.0 * difference)
+
+
+def compute_expected_likelihood_limit(
+    fitter, nll_min, param, cl_s, cl_b, *, mu0, sigma, mapping=None, contour_factor=1.0
+):
+    """Find the upper Asimov profile crossing for background quantile cl_b."""
+    _validate_threshold(cl_s)
+    _validate_factors(contour_factor)
+    if not 0 < cl_b < 1:
+        raise ValueError("Expected quantile must be between zero and one")
+    sqrt_target = ndtri(cl_b) - ndtri(cl_s * cl_b)
+
+    def residual(mu):
+        if mu == mu0:
+            return sqrt_target**2
+        q = _profile_q(fitter, nll_min, param, mu, mapping, contour_factor)
+        return sqrt_target**2 - q
+
+    return _upper_crossing(residual, mu0, sigma, r_init=mu0 + sigma * sqrt_target)
 
 
 def compute_likelihood_limit(
-    fitter, fitter_asimov, nllvalreduced, nllvalreduced_asimov, param, cl
+    fitter,
+    fitter_asimov,
+    nllvalreduced,
+    nllvalreduced_asimov,
+    param,
+    cl_s,
+    *,
+    muhat,
+    sigma,
+    mu0=0.0,
+    mapping=None,
+    r_init=None,
+    contour_factor=1.0,
+    contour_factor_asimov=1.0,
 ):
+    """Invert the observed and background-Asimov profiles in reported units.
 
-    # We have 2 fitters, one to fit the asimov dataset and one to fit the real data
-    # The two are allowed to have different parameters; but the POI has to be the same
+    The scalar being limited is the parameter or, when supplied, the mapping
+    itself. Its background value ``mu0`` sets the lower physical boundary.
+    Curvature-to-reported variance ratios calibrate each de-biased profile.
+    """
+    _validate_threshold(cl_s)
+    _validate_factors(contour_factor, contour_factor_asimov)
+    if not np.all(np.isfinite([muhat, mu0])):
+        raise ValueError("Expected finite best fits for data and Asimov")
+    log_alpha = np.log(cl_s)
+    lower = max(mu0, muhat)
+    ref = nllvalreduced
+    if muhat < mu0:
+        ref = fitter.profiled_nll_at_poi(param, mu0, mapping=mapping)
 
-    # initial values
-    idx = np.where(fitter.parms.astype(str) == param)[0][0]
-    xval = tf.identity(fitter.x).numpy()
+    def residual(mu):
+        qmu = qa = 0.0
+        if mu > lower:
+            qmu = _profile_q(fitter, ref, param, mu, mapping, contour_factor)
+        if mu > mu0:
+            qa = _profile_q(
+                fitter_asimov,
+                nllvalreduced_asimov,
+                param,
+                mu,
+                mapping,
+                contour_factor_asimov,
+            )
+        return _log_cls(qmu, qa) - log_alpha
 
-    xval_asimov = np.zeros_like(xval)
-    xval_asimov[idx] = xval[idx]
-    fitter_asimov.x.assign(xval_asimov)
-
-    # perform an asumov fit at xobs to get good starting values
-    fitter_asimov.freeze_params(param)
-    fitter_asimov.minimize()
-    fitter_asimov.defreeze_params(param)
-
-    xval_asimov = tf.identity(fitter_asimov.x).numpy()
-    xval_asimov = np.delete(xval_asimov, idx)
-    xval_init = np.concatenate([xval, xval_asimov])
-
-    # to find the upper limit we set the mu equal to mu_obs also for the asimov dataset
-    # xval_init[len(xval_init)//2:][idx] = xval_init[idx]
-
-    # TODO: modified statistics
-
-    def _compute_limit_constraint():
-        qmu = tf.sqrt(2 * (fitter._compute_nll() - nllvalreduced))
-        qA = tf.sqrt(2 * (fitter_asimov._compute_nll() - nllvalreduced_asimov))
-        constraint = cl * tfh.normal_cdf(qA - qmu) + tfh.normal_cdf(qmu) - 1
-
-        logger.debug(f"q_mu = {qmu}")
-        logger.debug(f"q_A = {qA}")
-        logger.debug(f"constraint = {constraint}")
-
-        logger.debug(f"fitter_asimov.x = {fitter_asimov.x}")
-        logger.debug(f"fitter.x = {fitter.x}")
-
-        return constraint
-
-    def _compute_limit_constraint_grad():
-        qmu = tf.sqrt(2 * (fitter._compute_nll() - nllvalreduced))
-        qA = tf.sqrt(2 * (fitter_asimov._compute_nll() - nllvalreduced_asimov))
-
-        phi_qmu = tfh.normal_pdf(qmu)
-        phi_qA_qmu = tfh.normal_pdf(qA - qmu)
-
-        with tf.GradientTape() as t:
-            val = tf.sqrt(2 * fitter._compute_nll())
-        dqmu_dx = t.gradient(val, fitter.x)
-
-        with tf.GradientTape() as t:
-            val = tf.sqrt(2 * fitter_asimov._compute_nll())
-        dqA_dx = t.gradient(val, fitter_asimov.x)
-
-        # from first fitter
-        dconstraint_dx1 = (phi_qmu - cl * phi_qA_qmu) * dqmu_dx
-
-        # from second fitter
-        dconstraint_dx2 = cl * phi_qA_qmu * dqA_dx
-
-        dconstraint_dx1 = dconstraint_dx1.numpy()
-        dconstraint_dx2 = dconstraint_dx2.numpy()
-
-        # common x[idx]
-        dconstraint_dx1[idx] = dconstraint_dx1[idx] + dconstraint_dx2[idx]
-
-        # drop x[idx] from second fitter
-        dconstraint_dx2 = np.delete(dconstraint_dx2, idx)
-
-        dconstraint_dx = np.concatenate([dconstraint_dx1, dconstraint_dx2])
-
-        logger.debug(f"q_mu = {qmu}")
-        logger.debug(f"q_A = {qA}")
-        logger.debug(f"dqmu_dx = {dqmu_dx}")
-        logger.debug(f"dqA_dx = {dqA_dx}")
-        logger.debug(f"dconstraint_dx1 = {dconstraint_dx1}")
-        logger.debug(f"dconstraint_dx2 = {dconstraint_dx2}")
-
-        logger.debug(f"dconstraint/dx = {dconstraint_dx}")
-
-        return dconstraint_dx
-
-    def scipy_constraint(xval):
-        logger.info(f"scipy_constraint: xval = {xval}")
-
-        nx = (len(xval) + 1) // 2
-        x1 = xval[:nx]
-        x2 = xval[nx:]
-        x2 = np.insert(x2, idx, x1[idx])
-
-        fitter.x.assign(x1)
-        fitter_asimov.x.assign(x2)
-        val = _compute_limit_constraint()
-        # val = limit_constraint(_compute_limit_constraint)
-        return val.numpy()
-
-    def scipy_constraint_grad(xval):
-        logger.info(f"scipy_constraint_grad: xval = {xval}")
-
-        nx = (len(xval) + 1) // 2
-        x1 = xval[:nx]
-        x2 = xval[nx:]
-        x2 = np.insert(x2, idx, x1[idx])
-
-        fitter.x.assign(x1)
-        fitter_asimov.x.assign(x2)
-
-        # val, grad = limit_constraint_val_grad(fitter, fitter_asimov, _compute_limit_constraint)
-        grad = _compute_limit_constraint_grad()
-        return grad
-
-    nlc = scipy.optimize.NonlinearConstraint(
-        fun=scipy_constraint,
-        lb=-0.5,  # -0.5 at qmu = 0
-        ub=0,
-        jac=scipy_constraint_grad,
-        hess=scipy.optimize.SR1(),  # TODO: use exact hessian or hessian vector product
-    )
-
-    # Objective function and its derivatives
-    def objective(params):
-        logger.debug(f"param[{idx}] = {params[idx]}")
-        return -params[idx]
-
-    def objective_jac(params):
-        jac = np.zeros_like(params)
-        jac[idx] = -0.001
-        return jac
-
-    def objective_hessp(params, v):
-        return np.zeros_like(v)
-
-    res = scipy.optimize.minimize(
-        objective,
-        xval_init,
-        method="trust-constr",
-        jac=objective_jac,
-        hessp=objective_hessp,
-        constraints=[nlc],
-        options={
-            "maxiter": 500,
-            "xtol": 1e-10,
-            "gtol": 1e-10,
-            # "verbose": 3
-        },
-    )
-
-    if not res["success"]:
-        logger.warning("No success")
-
-    limit = res["x"][idx]
-
+    limit = _upper_crossing(residual, lower, sigma, r_init)
     logger.info(f"Observed (Likelihood): {param} < {limit}")
-
     return limit
 
 
-def compute_gaussian_limit(param, xobs, xobs_err, xerr, cl_s):
-    logger.info(
-        f"Measured xobs +/- xobs_err (asimov err) = {xobs} +/- {xobs_err} ({xerr})"
-    )
+def compute_gaussian_limit(param, xobs, xobs_err, xerr, cl_s, mu0=0.0):
+    """Observed CLs limit with quadratic data and background-Asimov profiles."""
+    _validate_threshold(cl_s)
+    log_alpha = np.log(cl_s)
+    if not np.all(np.isfinite([mu0, xobs])):
+        raise ValueError("Expected finite best fits for data and Asimov")
+    if not np.isfinite(xobs_err) or xobs_err <= 0:
+        raise ValueError("Observed Gaussian uncertainty must be finite and positive")
 
-    # In general the limit in Gaussian approximation is not analytically solveable but we have to find the root of f(x)
-    if xobs < 0:
-        logger.debug("Use modified statistics")
-        # initial guess
-        r_init = 0
+    def residual(mu):
+        if xobs < mu0:
+            # Subtract the NLL at the background boundary. Factoring the
+            # difference of squares retains precision near that boundary.
+            qmu = (mu - mu0) * ((mu - mu0) + 2 * (mu0 - xobs)) / xobs_err**2
+        else:
+            qmu = (max(0.0, mu - xobs) / xobs_err) ** 2
+        qa = ((mu - mu0) / xerr) ** 2
+        return _log_cls(qmu, qa) - log_alpha
 
-        def qmu_sqrt(x):
-            return tf.sqrt(((x - xobs) / xobs_err) ** 2 - (xobs / xobs_err) ** 2)
-
-    else:
-        # initial guess
-        # Assume that the uncertainty in the asimov fit is the same as in the fit to data, then we can analytically solve for r
-        r_init = xobs - xerr * (tfh.normal_pdf(cl_s * tfh.normal_cdf(xobs / xerr)))
-
-        def qmu_sqrt(x):
-            return (x - xobs) / xobs_err
-
-    def qA_sqrt(x):
-        return x / xerr
-
-    def f(x):
-        qmu = qmu_sqrt(x)
-        qA = qA_sqrt(x)
-        return tfh.normal_cdf(-qmu) - cl_s * tfh.normal_cdf(qA - qmu)
-
-    res = root(f, r_init)
-    limit = res.x[0]
+    limit = _upper_crossing(residual, max(xobs, mu0), xerr)
     logger.info(f"Observed (Gaussian): {param} < {limit}")
     return limit

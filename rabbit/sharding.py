@@ -45,7 +45,6 @@ import numpy as np
 import tensorflow as tf
 from wums import logging
 
-from rabbit import external_likelihood
 from rabbit.bbstat.bbstat import BinByBinStat
 from rabbit.blinding import BlindingView
 from rabbit.fitter import Fitter
@@ -882,9 +881,7 @@ class MultiDeviceFitter(Fitter):
         def gnll_local(x):
             gview.x = x
             total = gview._compute_lc(full_nll=False)
-            lext = external_likelihood.compute_external_nll(
-                self.external_terms, x, self.indata.dtype, full_nll=False
-            )
+            lext = self._compute_external_nll(x=x)
             if lext is not None:
                 total = total + lext
             # Regularizer penalties belong here rather than in a shard: they
