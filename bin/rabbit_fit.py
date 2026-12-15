@@ -192,6 +192,17 @@ def make_parser():
         "and a summation of input bins, e.g. 'Select' and 'Project' mappings",
     )
     parser.add_argument(
+        "--noSaturatedHessianReuse",
+        default=False,
+        action="store_true",
+        help="With --computeSaturatedProjectionTests and --precondition: do not "
+        "reuse the post-fit Hessian for the saturated fit's first preconditioner, "
+        "but compute that Hessian again (the same matrix, to round-off). By default "
+        "it is reused when it is exactly the same matrix (see "
+        "Fitter.seed_fit_hess_from), which saves one full dense Hessian per "
+        "projection.",
+    )
+    parser.add_argument(
         "--noChi2",
         default=False,
         action="store_true",
@@ -394,7 +405,16 @@ def save_observed_hists(args, mappings, fitter, ws):
         )
 
 
-def save_hists(args, mappings, fitter, ws, prefit=True, profile=False, blind=False):
+def save_hists(
+    args,
+    mappings,
+    fitter,
+    ws,
+    prefit=True,
+    profile=False,
+    blind=False,
+    postfit_hess=None,
+):
 
     for mapping in mappings:
         logger.info(f"Save inclusive histogram for {mapping.key}")
@@ -619,6 +639,12 @@ def save_hists(args, mappings, fitter, ws, prefit=True, profile=False, blind=Fal
                             float("nan"), "mcstat_pvalue_saturated", mapping.key
                         )
                         saturated_ok = False
+                if saturated_ok and postfit_hess is not None:
+                    # the first preconditioner's reference matrix is the
+                    # composite Hessian at this start, which is the post-fit
+                    # one on the analysis parameters plus the bin-scale rows:
+                    # take it from there if it is exactly the same matrix
+                    fitter_saturated.seed_fit_hess_from(fitter, postfit_hess)
                 if saturated_ok:
                     # the start above is already the main (de-biased) fit's
                     # minimum, which q >= 0 relies on: warm (trust-constr only),
@@ -893,9 +919,25 @@ def external_postfit_variances(args, fitter):
     return ext_var
 
 
+def saturated_hessian_reuse(args, fitter):
+    """Whether the post-fit Hessian is kept for the saturated fits' first
+    preconditioner (see save_hists): only if one will be built from the exact
+    Hessian at their start."""
+    return (
+        args.saveHists
+        and args.computeSaturatedProjectionTests
+        and not args.noSaturatedHessianReuse
+        and fitter.precondition
+        and fitter.precondition_from == "hessian"
+    )
+
+
 def fit(args, fitter, ws, dofit=True):
+    """Returns the post-fit Hessian entry for save_hists' saturated tests
+    (Fitter.fit_hess_entry), or None."""
 
     edmval = None
+    postfit_hess = None
     # the faces held by the impacts: set below by the constrained post-fit,
     # never carried over from a previous fit (toys)
     fitter.postfit_faces = None
@@ -1009,11 +1051,15 @@ def fit(args, fitter, ws, dofit=True):
             # separately so a slow postfit can be attributed without bisecting
             # flags across 30-minute runs.
             _t_hess = time.perf_counter()
-            _, grad, hess = fitter.loss_val_grad_hess()
+            val, grad, hess = fitter.loss_val_grad_hess()
             logger.debug(
                 f"[timing] loss_val_grad_hess() (postfit cov): "
                 f"{time.perf_counter() - _t_hess:.1f} s"
             )
+            if saturated_hessian_reuse(args, fitter):
+                # the raw profiled Hessian (not the --covMode fisher bread),
+                # tagged with the state it belongs to
+                postfit_hess = fitter.fit_hess_entry(val, grad, hess)
 
             # --covMode fisher: replace the observed-Hessian curvature with the
             # Gauss-Newton expected information (J^T D J + nondata), used as the
@@ -1538,6 +1584,8 @@ def fit(args, fitter, ws, dofit=True):
 
         ws.contour_scan2D_hist(args.contourScan2D, contours, args.contourLevels)
 
+    return postfit_hess
+
 
 def main():
     start_time = time.time()
@@ -1912,7 +1960,9 @@ def main():
                     # a de-biased objective on Asimov data is recentred at the
                     # generating point, and its covariance is the expected one
                     ifitter.set_mcstat_asimov(ifit == -1)
-                    fit(args, ifitter, ws, dofit=ifit >= 0 and not args.noFit)
+                    postfit_hess = fit(
+                        args, ifitter, ws, dofit=ifit >= 0 and not args.noFit
+                    )
                     fit_time.append(time.time())
 
                     if args.saveHists:
@@ -1928,11 +1978,14 @@ def main():
                             prefit=False,
                             profile=not args.noPostfitProfileBB,
                             blind=blinded_fits[i],
+                            postfit_hess=postfit_hess,
                         )
                         logger.debug(
                             f"[timing] save_hists() (postfit, incl. saturated "
                             f"tests): {time.perf_counter() - _t_sh:.1f} s"
                         )
+                    # npar^2 doubles: not kept past the saturated tests
+                    postfit_hess = None
                 else:
                     fit_time.append(time.time())
 

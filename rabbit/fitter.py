@@ -5637,6 +5637,143 @@ class Fitter:
             ),
         )
 
+    def fit_hess_entry(self, val, grad, hess):
+        """A ``_cached_fit_hess`` entry for the exact profiled Hessian ``hess``
+        of THIS fitter at its current state, e.g. the post-fit one, for
+        :meth:`seed_fit_hess_from` to reuse on a fitter that extends this one."""
+        return (self._hess_cache_tag(profile=True), val, grad, hess)
+
+    def seed_fit_hess_from(self, source, entry, rtol=1e-9):
+        """Arm ``_cached_fit_hess`` with ``source``'s exact Hessian, embedded.
+
+        For a fitter whose parameters extend ``source``'s (the saturated test's
+        composite: the analysis parameters plus one bin scale per projected
+        bin) and whose loss equals ``source``'s on its parameters at the
+        current values of the extra ones (bin scales at 1), the Hessian here is
+        ``source``'s on the shared block, embedded by parameter NAME (the
+        layouts differ), plus the rows and columns of the extra parameters,
+        computed exactly from one HVP each. The next ``loss_val_grad_hess()``
+        at exactly this state (the first preconditioner's reference matrix)
+        then takes it instead of assembling the full matrix again; any change
+        of state first invalidates it (``_hess_cache_tag``).
+
+        ``entry`` is ``source.fit_hess_entry(...)``. Nothing is armed, and False
+        returned, unless: ``source`` is still at the state of the entry; every
+        ``source`` parameter is here, at bitwise the same value, centre,
+        frozen status and blinding offset; the data, its variances, tau and
+        the bin-by-bin centres are bitwise the same; there is no MC-stat
+        de-biasing (whose objectives are re-centred per fitter); and the loss
+        and its gradient on the shared parameters agree with the entry's to
+        ``rtol`` (the loss equality is the one ``q >= 0`` rests on). Only exact
+        Hessians may be passed: the cache is exact by contract.
+        """
+
+        def refuse(why):
+            logger.info(f"Not reusing the {source_desc} Hessian: {why}")
+            return False
+
+        source_desc = "post-fit"
+        if entry is None:
+            return refuse("none was computed")
+        tag, val_s, grad_s, hess_s = entry
+        if getattr(self, "mcstat_debias_active", False) or getattr(
+            source, "mcstat_debias_active", False
+        ):
+            return refuse("MC-stat de-biasing re-centres each objective")
+        if tag != source._hess_cache_tag(profile=True):
+            return refuse("the source fit's state changed since it was computed")
+
+        names = [bytes(p) for p in self.parms]
+        pos = {p: i for i, p in enumerate(names)}
+        if len(pos) != len(names):
+            return refuse("parameter names are not unique")
+        src_names = [bytes(p) for p in source.parms]
+        if any(p not in pos for p in src_names):
+            return refuse("parameters of the source fit are missing here")
+        idx = np.array([pos[p] for p in src_names], dtype=np.int64)
+        extra = np.setdiff1d(np.arange(len(names)), idx)
+
+        def same(a, b):
+            if a is None or b is None:
+                return a is None and b is None
+            a, b = np.asarray(a), np.asarray(b)
+            return a.shape == b.shape and a.tobytes() == b.tobytes()
+
+        if not same(self.x.numpy()[idx], source.x.numpy()):
+            return refuse("the parameter values differ")
+        if not same(self.x0.numpy()[idx], source.x0.numpy()):
+            return refuse("the constraint centres differ")
+        frozen = set(np.atleast_1d(self.frozen_indices).astype(np.int64).tolist())
+        src_frozen = set(np.atleast_1d(source.frozen_indices).astype(np.int64).tolist())
+        if {int(idx[i]) for i in src_frozen} != frozen.intersection(idx.tolist()):
+            return refuse("the frozen parameters differ")
+        if not (
+            same(self.nobs.numpy(), source.nobs.numpy())
+            and same(
+                None if self.varnobs is None else self.varnobs.numpy(),
+                None if source.varnobs is None else source.varnobs.numpy(),
+            )
+            and same(self.tau.numpy(), source.tau.numpy())
+            and self.bbstat.enabled == source.bbstat.enabled
+            and (
+                not self.bbstat.enabled
+                or same(self.bbstat.beta0.numpy(), source.bbstat.beta0.numpy())
+            )
+        ):
+            return refuse("the data, tau or the bin-by-bin centres differ")
+        if self.blinding.enabled != source.blinding.enabled:
+            return refuse("one fit is blinded, the other is not")
+        if self.blinding.enabled:
+            # offsets per POI (by name) and per systematic (same indata)
+            def poi_offsets(f):
+                off = f.blinding.offsets_poi_add
+                n = int(f.param_model.npoi)
+                vals = np.zeros(n) if off is None else off.numpy()
+                return {bytes(p): v for p, v in zip(f.parms[:n], vals)}
+
+            own, src = poi_offsets(self), poi_offsets(source)
+            if any(own.get(p) != v for p, v in src.items()) or not same(
+                self.blinding.offsets_theta.numpy(),
+                source.blinding.offsets_theta.numpy(),
+            ):
+                return refuse("the blinding offsets differ")
+
+        val, grad = self._loss_val_grad_profile(profile=True)
+        val_s = float(np.asarray(val_s))
+        if abs(float(val) - val_s) > rtol * max(1.0, abs(val_s)):
+            return refuse(
+                f"the loss differs ({float(val)!r} vs {val_s!r}): the extra "
+                "parameters are not at their identity"
+            )
+        g, g_s = grad.numpy()[idx], np.asarray(grad_s)
+        if np.max(np.abs(g - g_s), initial=0.0) > rtol * max(
+            1.0, np.max(np.abs(g_s), initial=0.0)
+        ):
+            return refuse("the gradients on the shared parameters differ")
+
+        n = len(names)
+        hess = np.empty((n, n), dtype=np.float64)
+        hess[np.ix_(idx, idx)] = np.asarray(hess_s)
+        if extra.size:
+            cols = self.hessian_from_hvps(block=extra, profile=True)
+            hess[:, extra] = cols
+            hess[extra, :] = cols.T
+            # the extra-extra block is in both: use its symmetric part
+            blk = cols[extra, :]
+            hess[np.ix_(extra, extra)] = 0.5 * (blk + blk.T)
+        logger.info(
+            f"Reusing the {source_desc} Hessian ({len(idx)} parameters) for the "
+            f"first dense Hessian here; {extra.size} HVPs for the new parameters "
+            f"instead of a full {n}x{n} Hessian"
+        )
+        self._cached_fit_hess = (
+            self._hess_cache_tag(profile=True),
+            val,
+            grad,
+            tf.constant(hess, dtype=self.indata.dtype),
+        )
+        return True
+
     def loss_val_grad_hess(self, profile=True):
         """Value, gradient and dense Hessian.
 

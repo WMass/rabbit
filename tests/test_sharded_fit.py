@@ -754,6 +754,13 @@ _SHARDED_SAFE = {
     "warn_if_weak",
     # parameter-level: reads one POI's blinding offset, no bin axis
     "poi_is_blinded",
+    # the post-fit Hessian handed in by the driver plus the state fingerprint
+    # loss_val_grad_hess already takes (_hess_cache_tag); and, on the saturated
+    # fitter, its embedding plus the bin-scale columns through
+    # _loss_val_grad_profile and hessian_from_hvps, the primitives
+    # loss_val_grad_hess itself uses
+    "fit_hess_entry",
+    "seed_fit_hess_from",
     # one minimize() and reduced_nll() through the sharded loss, like a scan
     # point, then restores x and the fitter-level beta. The sharded loss
     # profiles the betas from x at every evaluation, so every later output is
