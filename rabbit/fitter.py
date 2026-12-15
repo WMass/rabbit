@@ -186,6 +186,9 @@ class Fitter:
             # the traced functions of the other de-biasing setting
             # (_set_mcstat_debias_suspended)
             "_mcstat_tf_standby",
+            # direct analytical Hessian builder and final-iterate Hessian cache
+            "_direct_hessian",
+            "_cached_fit_hess",
         }
     )
     valid_systematic_types = ["log_normal", "normal"]
@@ -252,6 +255,7 @@ class Fitter:
         self.hessian_from_hvp = hvp_batch is not None
         # `or 256` would turn an explicit 0 into the default; test None
         self.hvp_batch = 256 if hvp_batch is None else int(hvp_batch)
+        self.use_direct_hessian = not getattr(options, "noDirectHessian", False)
         # Optional parameter preconditioning (see rabbit/preconditioner.py).
         # getattr so callers that build options objects by hand keep working.
         # Parameter snapshots (see rabbit/snapshot.py). Everything the fit has
@@ -1072,6 +1076,7 @@ class Fitter:
         if not self.blinding.enabled:
             return
         self.blinding._arm(blind)
+        self._cached_fit_hess = None
         if not blind:
             return
 
@@ -1395,6 +1400,7 @@ class Fitter:
                 parms=self.parms,
             )
         self._regularizers_armed = True
+        self._cached_fit_hess = None
         # The hard constraints resolve their positions by name too, so every
         # site that re-arms after a layout change (defaultassign, the saturated
         # test's re-init) covers them as well.
@@ -1876,6 +1882,9 @@ class Fitter:
 
     def hess_meat(self):
         """Dense Hessian of _compute_nll_meat (batched under --hvpBatch)."""
+        dh = self._get_direct_hessian()
+        if dh is not None:
+            return dh.hessian_meat()
         return self._scalar_hessian("meat", self._compute_nll_meat)
 
     def mcstat_coverage_warnings(self):
@@ -2874,6 +2883,18 @@ class Fitter:
             terms.append(0.5 * c * q)
         return tf.add_n(terms)
 
+    def _get_direct_hessian(self):
+        """Return a DirectHessianBuilder if the current fitter state supports it."""
+        from rabbit.direct_hessian import DirectHessianBuilder, can_use_direct_hessian
+
+        if not can_use_direct_hessian(self):
+            return None
+        builder = self.__dict__.get("_direct_hessian")
+        if builder is None:
+            builder = DirectHessianBuilder(self)
+            self._direct_hessian = builder
+        return builder if builder.can_handle_current_state() else None
+
     def _fisher_core(self, hess_obj, debiased):
         """Gauss-Newton (expected-information) curvature corresponding to the
         observed-Hessian `hess_obj`:
@@ -2896,6 +2917,9 @@ class Fitter:
         No per-term [nbins, nparams] Jacobian is built (a reverse-mode jacobian
         of an [nbins] output costs one backward pass per bin, i.e. O(nbins^2)).
         """
+        dh = self._get_direct_hessian()
+        if dh is not None:
+            return tf.cast(dh.fisher(debiased=debiased), hess_obj.dtype)
         shift = self._scalar_hessian(
             f"gn_shift_{debiased}", lambda: self._gn_shift(debiased)
         )
@@ -3244,6 +3268,16 @@ class Fitter:
         n = int(self.x.shape[0])
         if not self._fold_debias_active():
             return tf.zeros([n, n], dtype=self.indata.dtype)
+        dh = self._get_direct_hessian()
+        if dh is not None and dh.can_handle_split_meat():
+            try:
+                B = self._at_data_sigma_points(lambda: np.asarray(dh.split_meat()))
+                return tf.constant(0.5 * (B + B.T), dtype=self.indata.dtype)
+            except tf.errors.ResourceExhaustedError:
+                logger.warning(
+                    "Direct split-contrast meat ran out of device memory; "
+                    "falling back to batched HVP assembly."
+                )
         fn = self._mcstat_split_meat_fn()
 
         def compute():
@@ -3266,8 +3300,12 @@ class Fitter:
         likelihood at the current point, in the given --covMode, plus for the
         fold methods the split-contrast meat (mcstat_split_meat). Continuous-M
         uses the analytic H = A + M instead (cov_mcstat_sandwich)."""
-        H_obs = self.hess_meat()
-        H = self.fisher_curvature_full(H_obs) if covMode == "fisher" else H_obs
+        dh = self._get_direct_hessian()
+        if covMode == "fisher" and dh is not None:
+            H = tf.cast(dh.fisher(debiased=False), self.indata.dtype)
+        else:
+            H_obs = self.hess_meat()
+            H = self.fisher_curvature_full(H_obs) if covMode == "fisher" else H_obs
         if self._fold_debias_active():
             H = H + tf.cast(self.mcstat_split_meat(), H.dtype)
         return H
@@ -3880,11 +3918,15 @@ class Fitter:
             npar = int(self.x.shape[0])
             if nstat == 0:
                 hess_no_bbb = tf.zeros([0, 0], dtype=self.indata.dtype)
-            elif self.hessian_from_hvp and nstat < npar:
-                cols = self.hessian_from_hvps(block=np.arange(nstat), profile=False)
-                hess_no_bbb = tf.constant(cols[:nstat, :], dtype=self.indata.dtype)
             else:
-                _, _, hess_no_bbb = self.loss_val_grad_hess(profile=False)
+                dh = self._get_direct_hessian()
+                if dh is not None:
+                    hess_no_bbb = dh.hessian_stat_block(nstat, profile=False)
+                elif self.hessian_from_hvp and nstat < npar:
+                    cols = self.hessian_from_hvps(block=np.arange(nstat), profile=False)
+                    hess_no_bbb = tf.constant(cols[:nstat, :], dtype=self.indata.dtype)
+                else:
+                    _, _, hess_no_bbb = self.loss_val_grad_hess(profile=False)
         if cov is None:
             cov = self.cov
         if self.postfit_faces is not None:
@@ -5835,6 +5877,9 @@ class Fitter:
         jit = self.jit_compile
         # the kept set of the other de-biasing setting is now stale
         self._mcstat_tf_standby = None
+        # parameter layout or model may have changed (e.g. init_fit_parms)
+        self._direct_hessian = None
+        self._cached_fit_hess = None
 
         self.loss_val = tf.function(jit_compile=jit)(self._val)
         self.loss_val_grad = tf.function(jit_compile=jit)(self._val_grad)
@@ -5971,13 +6016,195 @@ class Fitter:
         _make_tf_functions)."""
         return self._batched_tf_fns[name]
 
+    def _hess_cache_tag(self, profile):
+        """Lightweight fingerprint invalidating _cached_fit_hess if state changed."""
+        asimov_on = bool(getattr(self, "_mcstat_asimov_on", False))
+        return (
+            bool(profile),
+            bool(self._mcstat_debias_suspended),
+            asimov_on,
+            tuple(int(i) for i in np.atleast_1d(self.frozen_indices)),
+            self.x.numpy().tobytes(),
+            self.nobs.numpy().tobytes(),
+            self.varnobs.numpy().tobytes() if self.varnobs is not None else b"",
+            self.x0.numpy().tobytes(),
+            self.tau.numpy().tobytes(),
+            self.bbstat.beta0.numpy().tobytes() if self.bbstat.enabled else b"",
+            self.mcstat_asimov_g0.numpy().tobytes() if asimov_on else b"",
+            self.mcstat_asimov_x0.numpy().tobytes() if asimov_on else b"",
+            (
+                self.blinding.offsets_poi_add.numpy().tobytes()
+                if self.blinding.enabled and self.blinding.offsets_poi_add is not None
+                else b""
+            ),
+            (
+                self.blinding.offsets_theta.numpy().tobytes()
+                if self.blinding.enabled and self.blinding.offsets_theta is not None
+                else b""
+            ),
+        )
+
+    def fit_hess_entry(self, val, grad, hess):
+        """A ``_cached_fit_hess`` entry for the exact profiled Hessian ``hess``
+        of THIS fitter at its current state, e.g. the post-fit one, for
+        :meth:`seed_fit_hess_from` to reuse on a fitter that extends this one."""
+        return (self._hess_cache_tag(profile=True), val, grad, hess)
+
+    def seed_fit_hess_from(self, source, entry, rtol=1e-9):
+        """Arm ``_cached_fit_hess`` with ``source``'s exact Hessian, embedded.
+
+        For a fitter whose parameters extend ``source``'s (the saturated test's
+        composite: the analysis parameters plus one bin scale per projected
+        bin) and whose loss equals ``source``'s on its parameters at the
+        current values of the extra ones (bin scales at 1), the Hessian here is
+        ``source``'s on the shared block, embedded by parameter NAME (the
+        layouts differ), plus the rows and columns of the extra parameters,
+        computed exactly from one HVP each. The next ``loss_val_grad_hess()``
+        at exactly this state (the first preconditioner's reference matrix)
+        then takes it instead of assembling the full matrix again; any change
+        of state first invalidates it (``_hess_cache_tag``).
+
+        ``entry`` is ``source.fit_hess_entry(...)``. Nothing is armed, and False
+        returned, unless: ``source`` is still at the state of the entry; every
+        ``source`` parameter is here, at bitwise the same value, centre,
+        frozen status and blinding offset; the data, its variances, tau and
+        the bin-by-bin centres are bitwise the same; there is no MC-stat
+        de-biasing (whose objectives are re-centred per fitter); and the loss
+        and its gradient on the shared parameters agree with the entry's to
+        ``rtol`` (the loss equality is the one ``q >= 0`` rests on). Only exact
+        Hessians may be passed: the cache is exact by contract.
+        """
+
+        def refuse(why):
+            logger.info(f"Not reusing the {source_desc} Hessian: {why}")
+            return False
+
+        source_desc = "post-fit"
+        if entry is None:
+            return refuse("none was computed")
+        tag, val_s, grad_s, hess_s = entry
+        if getattr(self, "mcstat_debias_active", False) or getattr(
+            source, "mcstat_debias_active", False
+        ):
+            return refuse("MC-stat de-biasing re-centres each objective")
+        if tag != source._hess_cache_tag(profile=True):
+            return refuse("the source fit's state changed since it was computed")
+
+        names = [bytes(p) for p in self.parms]
+        pos = {p: i for i, p in enumerate(names)}
+        if len(pos) != len(names):
+            return refuse("parameter names are not unique")
+        src_names = [bytes(p) for p in source.parms]
+        if any(p not in pos for p in src_names):
+            return refuse("parameters of the source fit are missing here")
+        idx = np.array([pos[p] for p in src_names], dtype=np.int64)
+        extra = np.setdiff1d(np.arange(len(names)), idx)
+
+        def same(a, b):
+            if a is None or b is None:
+                return a is None and b is None
+            a, b = np.asarray(a), np.asarray(b)
+            return a.shape == b.shape and a.tobytes() == b.tobytes()
+
+        if not same(self.x.numpy()[idx], source.x.numpy()):
+            return refuse("the parameter values differ")
+        if not same(self.x0.numpy()[idx], source.x0.numpy()):
+            return refuse("the constraint centres differ")
+        frozen = set(np.atleast_1d(self.frozen_indices).astype(np.int64).tolist())
+        src_frozen = set(np.atleast_1d(source.frozen_indices).astype(np.int64).tolist())
+        if {int(idx[i]) for i in src_frozen} != frozen.intersection(idx.tolist()):
+            return refuse("the frozen parameters differ")
+        if not (
+            same(self.nobs.numpy(), source.nobs.numpy())
+            and same(
+                None if self.varnobs is None else self.varnobs.numpy(),
+                None if source.varnobs is None else source.varnobs.numpy(),
+            )
+            and same(self.tau.numpy(), source.tau.numpy())
+            and self.bbstat.enabled == source.bbstat.enabled
+            and (
+                not self.bbstat.enabled
+                or same(self.bbstat.beta0.numpy(), source.bbstat.beta0.numpy())
+            )
+        ):
+            return refuse("the data, tau or the bin-by-bin centres differ")
+        if self.blinding.enabled != source.blinding.enabled:
+            return refuse("one fit is blinded, the other is not")
+        if self.blinding.enabled:
+            # offsets per POI (by name) and per systematic (same indata)
+            def poi_offsets(f):
+                off = f.blinding.offsets_poi_add
+                n = int(f.param_model.npoi)
+                vals = np.zeros(n) if off is None else off.numpy()
+                return {bytes(p): v for p, v in zip(f.parms[:n], vals)}
+
+            own, src = poi_offsets(self), poi_offsets(source)
+            if any(own.get(p) != v for p, v in src.items()) or not same(
+                self.blinding.offsets_theta.numpy(),
+                source.blinding.offsets_theta.numpy(),
+            ):
+                return refuse("the blinding offsets differ")
+
+        val, grad = self._loss_val_grad_profile(profile=True)
+        val_s = float(np.asarray(val_s))
+        if abs(float(val) - val_s) > rtol * max(1.0, abs(val_s)):
+            return refuse(
+                f"the loss differs ({float(val)!r} vs {val_s!r}): the extra "
+                "parameters are not at their identity"
+            )
+        g, g_s = grad.numpy()[idx], np.asarray(grad_s)
+        if np.max(np.abs(g - g_s), initial=0.0) > rtol * max(
+            1.0, np.max(np.abs(g_s), initial=0.0)
+        ):
+            return refuse("the gradients on the shared parameters differ")
+
+        n = len(names)
+        hess = np.empty((n, n), dtype=np.float64)
+        hess[np.ix_(idx, idx)] = np.asarray(hess_s)
+        if extra.size:
+            cols = self.hessian_from_hvps(block=extra, profile=True)
+            hess[:, extra] = cols
+            hess[extra, :] = cols.T
+            # the extra-extra block is in both: use its symmetric part
+            blk = cols[extra, :]
+            hess[np.ix_(extra, extra)] = 0.5 * (blk + blk.T)
+        logger.info(
+            f"Reusing the {source_desc} Hessian ({len(idx)} parameters) for the "
+            f"first dense Hessian here; {extra.size} HVPs for the new parameters "
+            f"instead of a full {n}x{n} Hessian"
+        )
+        self._cached_fit_hess = (
+            self._hess_cache_tag(profile=True),
+            val,
+            grad,
+            tf.constant(hess, dtype=self.indata.dtype),
+        )
+        return True
+
     def loss_val_grad_hess(self, profile=True):
         """Value, gradient and dense Hessian.
 
-        With --hvpBatch the Hessian is assembled from batches of that many
-        HVPs (see hessian_from_hvps), which bounds the memory by the batch
-        instead of the parameter count; otherwise it is one tape.jacobian.
+        When the model falls in the dense binned subset supported by
+        :mod:`rabbit.direct_hessian`, the exact Hessian is assembled on device
+        via dense BLAS contractions. Otherwise, with --hvpBatch the Hessian is
+        assembled from batches of that many HVPs (see hessian_from_hvps), which
+        bounds the memory by the batch instead of the parameter count; without
+        --hvpBatch it is one tape.jacobian.
         """
+        cached = self.__dict__.get("_cached_fit_hess")
+        if cached is not None:
+            tag, val_c, grad_c, hess_c = cached
+            if tag == self._hess_cache_tag(profile):
+                self._cached_fit_hess = None
+                return val_c, grad_c, hess_c
+            self._cached_fit_hess = None
+
+        dh = self._get_direct_hessian()
+        if dh is not None:
+            val, grad = self._loss_val_grad_profile(profile=profile)
+            hess = dh.hessian(profile=profile)
+            return val, grad, hess
+
         if not self.hessian_from_hvp:
             return self._loss_val_grad_hess_jacobian(profile=profile)
         val, grad = self._loss_val_grad_profile(profile=profile)
@@ -6845,7 +7072,26 @@ class Fitter:
                     logger.debug(ex)
                 else:
                     xval = floating.embed(res["x"])
+                    # Pop before embed_result so the copied OptimizeResult under
+                    # --freezeParameters does not retain the dense Hessian tensor.
+                    final_hs = res.pop("_final_hess_state", None)
                     self.minimizer_result = floating.embed_result(res)
+                    # Reuse the final dense Hessian from exact trust-region
+                    # methods when unpreconditioned and no parameters are frozen
+                    # (same physical coordinates as postfit loss_val_grad_hess).
+                    if (
+                        final_hs is not None
+                        and not pc_cell[0].enabled
+                        and floating.idx is None
+                    ):
+                        hx, hval, hgrad, hmat = final_hs
+                        self.x.assign(pc_cell[0].to_physical(hx))
+                        self._cached_fit_hess = (
+                            self._hess_cache_tag(profile=True),
+                            tf.constant(hval, dtype=self.indata.dtype),
+                            hgrad,
+                            hmat,
+                        )
                     logger.debug(res)
 
                 callback = merge_callbacks(callback, cb)
@@ -7047,8 +7293,25 @@ class Fitter:
                 "MC-stat de-biasing: minimizing the ordinary likelihood first and "
                 "starting the de-biased fit from its minimum"
             )
-            with self._ordinary_likelihood():
-                self._minimize(warm_start=warm_start)
+            saved_gtol = self.minimizer_gtol
+            if self.minimizer_method in (
+                "tf-trust-exact",
+                "tf-trust-krylov",
+                "tf-trust-ncg",
+                "trust-exact",
+                "trust-krylov",
+                "trust-ncg",
+                "BFGS",
+                "L-BFGS-B",
+            ):
+                self.minimizer_gtol = max(
+                    0.0 if saved_gtol is None else float(saved_gtol), 1e-3
+                )
+            try:
+                with self._ordinary_likelihood():
+                    self._minimize(warm_start=warm_start)
+            finally:
+                self.minimizer_gtol = saved_gtol
             logger.debug(f"ordinary-likelihood minimum (warm start): {self.x.numpy()}")
         return self._minimize(warm_start=warm_start)
 
