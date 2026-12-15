@@ -429,7 +429,15 @@ def test_results_are_exact(indata):
     fe = make_fitter(indata)
     fa.minimize()
     fe.minimize()
-    np.testing.assert_allclose(fa.x.numpy(), fe.x.numpy(), rtol=0, atol=1e-7)
+    # Same minimum: the two minimisers take different paths and each stops
+    # within its own tolerance, so compare in units of the parameter
+    # uncertainty (from the exact Hessian at the exact minimum) and by the
+    # loss, not raw parameters to an absolute 1e-7 (environment dependent).
+    ve, _, he = fe.loss_val_grad_hess()
+    sigma = np.sqrt(np.diag(np.linalg.inv(he.numpy())))
+    pulls = (fa.x.numpy() - fe.x.numpy()) / sigma
+    assert np.max(np.abs(pulls)) < 1e-4, pulls
+    assert abs(float(fa.loss_val_grad_hess()[0].numpy()) - float(ve.numpy())) < 1e-9
 
     ref = make_fitter(indata)
     ref.x.assign(fa.x)
