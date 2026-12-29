@@ -40,17 +40,20 @@ def _compute_global_impacts_beta0_jvp(
     profile=True,
 ):
     """
-    Computes global impacts from beta parameters via JVP in forward accumulator mode.
-    Runs one forward pass per column of 'cov_dexpdx', all at once in tf.vectorized_map,
-    and never forms dbeta/dx. This wins when 'cov_dexpdx' has few columns (impacts on
-    parameters) or there are many more beta parameters than explicit parameters (x),
-    e.g. --binByBinStatMode full. With many columns and few beta parameters (impacts
-    on many observable bins in lite mode) the backward mode is as fast and uses less
-    memory.
+    Computes global impacts from beta parameters via Jacobian-vector products (JVPs).
+    Computes one product dbeta/dx @ v per column v of 'cov_dexpdx', all at once in
+    tf.vectorized_map, and never forms dbeta/dx. This wins when 'cov_dexpdx' has few
+    columns (impacts on parameters) or there are many more beta parameters than explicit
+    parameters (x), e.g. --binByBinStatMode full. With many columns and few beta
+    parameters (impacts on many observable bins in lite mode) the backward mode can use
+    less memory.
 
-    The pass under the ForwardAccumulator calls 'compute_yields_with_beta_fn' with
-    forward_mode=True: a sparse tensor's CSR matmul cannot be differentiated in
-    forward mode (see Fitter._compute_yields_noBBB_batched).
+    The JVP is the gradient of a vector-Jacobian product: g(u) = u @ dbeta/dx is linear
+    in u, so the gradient of g(u) @ v with respect to u is dbeta/dx @ v for any u.
+    tf.autodiff.ForwardAccumulator is not used because it gives every input without a
+    tangent an explicit tensor of zeros. For the systematic variations (logk), the largest
+    tensor of the fit, that is a full second copy in dense mode, and in sparse mode the
+    CSR matmul cannot be differentiated that way at all.
     """
     with tf.GradientTape() as t2:
         t2.watch(ubeta)
@@ -79,12 +82,19 @@ def _compute_global_impacts_beta0_jvp(
     # empty outputs of a while_loop or adding operands whose shapes disagree.
     if profile and cov_dexpdx.shape[-1] != 0:
         # dbeta/dx is None if not profiled (no relation)
-        def _tangents(tangent_vector):
-            with tf.autodiff.ForwardAccumulator(x, tangent_vector) as acc:
+        with tf.GradientTape(persistent=True, watch_accessed_variables=False) as t_u:
+            with tf.GradientTape(watch_accessed_variables=False) as t_x:
+                t_x.watch(x)
                 *_, beta = compute_yields_with_beta_fn(
-                    profile=True, compute_norm=False, full=False, forward_mode=True
+                    profile=True, compute_norm=False, full=False
                 )
-            return acc.jvp(beta)
+            # the value of u is irrelevant, only its shape matters
+            u = tf.zeros_like(beta)
+            t_u.watch(u)
+            vjp = t_x.gradient(beta, x, output_gradients=u)
+
+        def _tangents(tangent_vector):
+            return t_u.gradient(vjp, u, output_gradients=tangent_vector)
 
         tangents = tf.transpose(cov_dexpdx)
         if tangents.shape[0] == 1:

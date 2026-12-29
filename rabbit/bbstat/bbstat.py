@@ -1171,7 +1171,7 @@ class BinByBinStat:
         a recorded loop would keep the intermediates of every iteration
         for the backward pass (and across the vectorised directions of the
         Hessian), and a captured tf.Variable cannot be vectorised by
-        tf.vectorized_map under a ForwardAccumulator (JVP global impacts).
+        tf.vectorized_map under a ForwardAccumulator.
         """
         inputs_stop = tf.nest.map_structure(tf.stop_gradient, inputs)
 
