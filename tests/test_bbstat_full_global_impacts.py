@@ -1,8 +1,8 @@
 """Global impacts with --binByBinStatType gamma --binByBinStatMode full.
 
 That mode profiles beta with a Newton loop. The default (JVP) global impacts
-run it under a ForwardAccumulator inside tf.vectorized_map, which cannot
-vectorise a loop that captures a tf.Variable, so this used to crash with
+used to run it under a ForwardAccumulator inside tf.vectorized_map, which cannot
+vectorise a loop that captures a tf.Variable, so this crashed with
 "Tried to take gradients (or similar) of a variable without handle data".
 The JVP result must agree with the traditional backward-mode one.
 

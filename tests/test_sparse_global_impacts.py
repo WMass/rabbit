@@ -1,19 +1,19 @@
 """Global impacts with bin-by-bin stat on a sparse tensor.
 
-The default (JVP) global impacts differentiate the profiled beta in forward
-mode, with tf.autodiff.ForwardAccumulator inside tf.vectorized_map. A sparse
-tensor's yields contract logk with tf.linalg.sparse's CSR matmul, and the
-accumulator gives every input without a tangent a zeros_like one -- the
-CSRSparseMatrix variant included, for which TensorFlow has no CPU ZEROS_LIKE
-kernel. So --globalImpacts on a sparse tensor failed whenever bin-by-bin stat
-was on (CI's sparse fit runs with --noBinByBinStat):
+The default (JVP) global impacts used to differentiate the profiled beta with
+tf.autodiff.ForwardAccumulator inside tf.vectorized_map. A sparse tensor's yields
+contract logk with tf.linalg.sparse's CSR matmul, and the accumulator gives every
+input without a tangent a zeros_like one -- the CSRSparseMatrix variant included,
+for which TensorFlow has no CPU ZEROS_LIKE kernel. So --globalImpacts on a sparse
+tensor failed whenever bin-by-bin stat was on (CI's sparse fit runs with
+--noBinByBinStat):
 
   InternalError: No unary variant unary_op function found for op ZEROS_LIKE
   Variant type_name: tensorflow::CSRSparseMatrix for device type: CPU
 
 At the same parameters and covariance, the sparse tensor must give the global
 impacts of the dense tensor of the same model, on the parameters and on the
-observable bins, in forward (default) and backward mode alike.
+observable bins, in JVP (default) and backward mode alike.
 """
 
 import numpy as np
