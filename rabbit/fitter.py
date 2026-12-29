@@ -4022,8 +4022,8 @@ class Fitter:
         if self.global_impacts_eager == "off":
             return False
         # "auto": eager avoids @tf.function tracing overhead when no inner
-        # pfor/Jacobian loop is needed (bin-by-bin stat disabled, or forward-
-        # mode JVP with at most one POI/NOI target).
+        # pfor/Jacobian loop is needed (bin-by-bin stat disabled, or JVP with
+        # at most one POI/NOI target).
         if not self.bbstat.enabled:
             return True
         n_targets = self.param_model.npoi + len(self.indata.noiidxs)
